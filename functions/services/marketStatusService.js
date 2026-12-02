@@ -218,7 +218,11 @@ async function syncMarketHolidays() {
     
     for (const holiday of holidays) {
       if (holiday.atDate) {
-        holidayMap[holiday.atDate] = holiday.eventName;
+        // HU 6.17 (RN-6.17-A/B): un día con horario (`tradingHour`, p. ej. 09:30-13:00) es una sesión
+        // corta y es día hábil; solo los días sin horario (cierre completo) son festivo.
+        if (!holiday.tradingHour) {
+          holidayMap[holiday.atDate] = holiday.eventName;
+        }
         holidayList.push({
           date: holiday.atDate,
           name: holiday.eventName,
@@ -238,9 +242,11 @@ async function syncMarketHolidays() {
       source: 'finnhub'
     };
     
-    await db.collection('marketHolidays').doc('US').set(dataToSave, { merge: true });
+    // HU 6.17 (RN-6.17-D): reemplazar el documento completo. Con `merge: true` el mapa anidado se
+    // fusionaba con el anterior y una fecha mal guardada no se retiraba nunca.
+    await db.collection('marketHolidays').doc('US').set(dataToSave);
     
-    console.log(`✅ Festivos sincronizados: ${holidayList.length} días festivos guardados`);
+    console.log(`✅ Festivos sincronizados: ${Object.keys(holidayMap).length} festivos y ${holidayList.length - Object.keys(holidayMap).length} sesiones cortas`);
     console.log(`📅 Próximos festivos:`, holidayList.slice(0, 5).map(h => `${h.date}: ${h.name}`));
     
     return { success: true, holidaysCount: holidayList.length };
