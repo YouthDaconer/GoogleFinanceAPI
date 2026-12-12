@@ -41,6 +41,12 @@ const RATE_LIMITS = {
   // en segundo plano y consume cuota del motor de IA. Limite bajo a proposito
   startAnalysis: { limit: 10, windowMs: 60000 },
   getAnalysisState: { limit: 30, windowMs: 60000 },
+  // HU 8.1: conexión con IBKR. Son acciones infrecuentes; el límite que de
+  // verdad protege a IBKR es el presupuesto por token (ibkrRequestBudget)
+  ibkrValidateConnection: { limit: 10, windowMs: 60000 },
+  ibkrSaveConnection: { limit: 10, windowMs: 60000 },
+  ibkrUpdateAssignments: { limit: 10, windowMs: 60000 },
+  ibkrDisconnect: { limit: 10, windowMs: 60000 },
 
   // ═══════════════════════════════════════════════════════════════
   // 🟡 Operaciones de Lectura

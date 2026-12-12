@@ -19,6 +19,7 @@
   "main": "index.js",
   "dependencies": {
     "@aws-sdk/client-ses": "^3.1024.0",
+    "@google-cloud/kms": "^5.7.0",
     "@types/markdown-it": "^12.2.3",
     "@whop/sdk": "0.0.35",
     "ajv": "^8.12.0",

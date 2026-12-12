@@ -139,7 +139,7 @@ describe("processWebhookEvent", () => {
   };
 
   describe("CHECKOUT_COMPLETED", () => {
-    test("Pro writes Firestore with 21 features and subscriptionOrigin: checkout", async () => {
+    test("Pro writes Firestore with 22 features and subscriptionOrigin: checkout", async () => {
       await processWebhookEvent({
         ...baseWebhookResult,
         type: PAYMENT_EVENT_TYPES.CHECKOUT_COMPLETED,
@@ -155,7 +155,7 @@ describe("processWebhookEvent", () => {
       expect(writtenData.subscriptionOrigin).toBe("checkout");
       expect(writtenData.subscriptionId).toBe("sub-100");
       expect(writtenData.providerCustomerId).toBe("cust-200");
-      expect(Object.keys(writtenData.features)).toHaveLength(21);
+      expect(Object.keys(writtenData.features)).toHaveLength(22);
       expect(writtenData.features).toEqual(PLAN_FEATURES.pro);
 
       // Verify merge: true
@@ -182,7 +182,7 @@ describe("processWebhookEvent", () => {
   });
 
   describe("SUBSCRIPTION_CANCELED", () => {
-    test("degrades to Free with 21 keys using buildSubscriptionData", async () => {
+    test("degrades to Free with 22 keys using buildSubscriptionData", async () => {
       await processWebhookEvent({
         ...baseWebhookResult,
         type: PAYMENT_EVENT_TYPES.SUBSCRIPTION_CANCELED,
@@ -193,7 +193,7 @@ describe("processWebhookEvent", () => {
       const writtenData = mockSet.mock.calls[0][0].subscription;
 
       expect(writtenData.planId).toBe("free");
-      expect(Object.keys(writtenData.features)).toHaveLength(21);
+      expect(Object.keys(writtenData.features)).toHaveLength(22);
       expect(writtenData.features).toEqual(PLAN_FEATURES.free);
       expect(writtenData.subscriptionId).toBeNull();
       expect(writtenData.providerCustomerId).toBeNull();

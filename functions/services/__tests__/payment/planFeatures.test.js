@@ -44,6 +44,8 @@ describe("PLAN_FEATURES", () => {
     expect(free.hasDividendProjections).toBe(false);
     expect(free.hasBriefings).toBe(false);
     expect(free.hasEtfAnalyzer).toBe(false);
+    // HU 8.1 (RN-8.1-J): la integración con IBKR no es del plan gratuito
+    expect(free.hasBrokerSync).toBe(false);
   });
 
   test("pro plan has all features enabled including new keys", () => {
@@ -66,6 +68,8 @@ describe("PLAN_FEATURES", () => {
     expect(pro.hasDividendProjections).toBe(true);
     expect(pro.hasBriefings).toBe(true);
     expect(pro.hasEtfAnalyzer).toBe(true);
+    // HU 8.1 (RN-8.1-J): Pro y Lifetime sincronizan con IBKR
+    expect(pro.hasBrokerSync).toBe(true);
   });
 
   test("lifetime plan has priority support", () => {
@@ -78,9 +82,9 @@ describe("PLAN_FEATURES", () => {
     expect(lifetimeRest).toEqual(proRest);
   });
 
-  test("each plan has exactly 21 feature keys", () => {
+  test("each plan has exactly 22 feature keys", () => {
     for (const planId of VALID_PLANS) {
-      expect(Object.keys(PLAN_FEATURES[planId])).toHaveLength(21);
+      expect(Object.keys(PLAN_FEATURES[planId])).toHaveLength(22);
     }
   });
 
@@ -91,7 +95,7 @@ describe("PLAN_FEATURES", () => {
   });
 
   // BUG-GATE-002 prevention: canonical key names must match frontend contract
-  test("all plans have the exact 21 canonical feature key names", () => {
+  test("all plans have the exact 22 canonical feature key names", () => {
     const canonicalKeys = [
       "alertLimit",
       "hasAiInsights",
@@ -99,6 +103,7 @@ describe("PLAN_FEATURES", () => {
       "hasAttribution",
       "hasBacktesting",
       "hasBriefings",
+      "hasBrokerSync",
       "hasDividendProjections",
       "hasEtfAnalyzer",
       "hasExportCsv",
@@ -172,7 +177,7 @@ describe("buildSubscriptionData", () => {
     expect(result.features.hasRiskMetrics).toBe(false);
     expect(result.features.maxAccounts).toBe(2);
     expect(result.features.historyDays).toBe(365);
-    expect(Object.keys(result.features)).toHaveLength(21);
+    expect(Object.keys(result.features)).toHaveLength(22);
   });
 
   test("invalid planId defaults to free features", async () => {

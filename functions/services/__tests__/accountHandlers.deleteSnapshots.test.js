@@ -105,6 +105,12 @@ jest.mock("../helpers/subscriptionValidator", () => ({
   validateFeatureAccess: jest.fn(),
 }));
 
+// HU 8.1: el borrado tambien quita la asignacion de IBKR; aqui no se prueba
+// eso, y sin el doble iria contra el Firestore real
+jest.mock('../ibkr/ibkrConnectionsRepository', () => ({
+  quitarAsignacionesDeCuenta: jest.fn().mockResolvedValue(0),
+}));
+
 const { deletePortfolioAccount } = require("../handlers/accountHandlers");
 
 // ============================================================================

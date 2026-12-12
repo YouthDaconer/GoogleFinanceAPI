@@ -45,6 +45,9 @@ const BASE_FEATURES = {
   hasDividendProjections: true,
   hasBriefings: true,
   hasEtfAnalyzer: true,
+  // HU 8.1 (RN-8.1-J): la integración con IBKR es de Pro y Lifetime. Clave
+  // propia y no hasImport, porque el plan gratuito también importa archivos.
+  hasBrokerSync: true,
 };
 
 const PLAN_FEATURES_FALLBACK = {
@@ -70,6 +73,7 @@ const PLAN_FEATURES_FALLBACK = {
     hasDividendProjections: false,
     hasBriefings: false,
     hasEtfAnalyzer: false,
+    hasBrokerSync: false,
   },
   pro: { ...BASE_FEATURES },
   lifetime: { ...BASE_FEATURES, supportLevel: "priority" },

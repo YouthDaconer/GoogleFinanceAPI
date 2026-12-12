@@ -46,7 +46,7 @@ describe("Webhook → Firestore integration flows", () => {
   };
 
   describe("CHECKOUT_COMPLETED Pro", () => {
-    test("writes pro subscription with 21 features and subscriptionOrigin: checkout", async () => {
+    test("writes pro subscription with 22 features and subscriptionOrigin: checkout", async () => {
       await processWebhookEvent({
         ...baseWebhookResult,
         type: PAYMENT_EVENT_TYPES.CHECKOUT_COMPLETED,
@@ -64,7 +64,7 @@ describe("Webhook → Firestore integration flows", () => {
       expect(writtenData.subscriptionOrigin).toBe("checkout");
       expect(writtenData.subscriptionId).toBe("sub_123");
       expect(writtenData.providerCustomerId).toBe("cust_456");
-      expect(Object.keys(writtenData.features)).toHaveLength(21);
+      expect(Object.keys(writtenData.features)).toHaveLength(22);
       expect(writtenData.features).toEqual(PLAN_FEATURES_FALLBACK.pro);
       expect(mockSet.mock.calls[0][1]).toEqual({ merge: true });
     });
@@ -87,7 +87,7 @@ describe("Webhook → Firestore integration flows", () => {
       expect(writtenData.purchasedAt).toBe("2026-04-04T12:00:00.000Z");
       expect(writtenData.interval).toBe("lifetime");
       expect(writtenData.subscriptionOrigin).toBe("checkout");
-      expect(Object.keys(writtenData.features)).toHaveLength(21);
+      expect(Object.keys(writtenData.features)).toHaveLength(22);
       expect(writtenData.features).toEqual(PLAN_FEATURES_FALLBACK.lifetime);
       expect(mockSet.mock.calls[0][1]).toEqual({ merge: true });
     });
@@ -147,7 +147,7 @@ describe("Webhook → Firestore integration flows", () => {
   });
 
   describe("SUBSCRIPTION_CANCELED", () => {
-    test("degrades to Free plan with 21 features", async () => {
+    test("degrades to Free plan with 22 features", async () => {
       await processWebhookEvent({
         ...baseWebhookResult,
         type: PAYMENT_EVENT_TYPES.SUBSCRIPTION_CANCELED,
@@ -159,7 +159,7 @@ describe("Webhook → Firestore integration flows", () => {
       const writtenData = mockSet.mock.calls[0][0].subscription;
       expect(writtenData.planId).toBe("free");
       expect(writtenData.status).toBe("canceled");
-      expect(Object.keys(writtenData.features)).toHaveLength(21);
+      expect(Object.keys(writtenData.features)).toHaveLength(22);
       expect(writtenData.features).toEqual(PLAN_FEATURES_FALLBACK.free);
       expect(writtenData.subscriptionId).toBeNull();
       expect(writtenData.providerCustomerId).toBeNull();

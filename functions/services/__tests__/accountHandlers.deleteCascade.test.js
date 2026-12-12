@@ -116,6 +116,12 @@ jest.mock("../helpers/subscriptionValidator", () => ({
   validateFeatureAccess: jest.fn(),
 }));
 
+// HU 8.1: el borrado quita la asignacion de IBKR de la cuenta (Escenario 10)
+const mockQuitarAsignaciones = jest.fn().mockResolvedValue(0);
+jest.mock('../ibkr/ibkrConnectionsRepository', () => ({
+  quitarAsignacionesDeCuenta: (...args) => mockQuitarAsignaciones(...args),
+}));
+
 const { deletePortfolioAccount } = require("../handlers/accountHandlers");
 
 // ============================================================================
@@ -344,6 +350,50 @@ describe('FIX-DELETE-002: borrado en cascada de la cuenta', () => {
 
       await expect(deletePortfolioAccount(CONTEXT, PAYLOAD)).rejects.toThrow();
       expect(mockDocDelete).not.toHaveBeenCalled();
+    });
+  });
+
+  // =========================================================================
+  // HU 8.1 — una cuenta vinculada a IBKR (Escenario 10, QA-20)
+  // =========================================================================
+
+  describe('HU 8.1: eliminar una cuenta vinculada a IBKR (QA-20)', () => {
+    test('quita la asignacion de IBKR de la cuenta eliminada, del usuario que la elimina', async () => {
+      mockQuitarAsignaciones.mockResolvedValue(1);
+
+      const result = await deletePortfolioAccount(CONTEXT, PAYLOAD);
+
+      expect(result.success).toBe(true);
+      expect(mockQuitarAsignaciones).toHaveBeenCalledWith('user-1', 'acc-123');
+    });
+
+    test('la asignacion se quita despues de borrar la cuenta, no antes', async () => {
+      const orden = [];
+      mockDocDelete.mockImplementationOnce(async () => { orden.push('cuenta'); });
+      mockQuitarAsignaciones.mockImplementationOnce(async () => { orden.push('ibkr'); return 1; });
+
+      await deletePortfolioAccount(CONTEXT, PAYLOAD);
+
+      expect(orden).toEqual(['cuenta', 'ibkr']);
+    });
+
+    test('si quitar la asignacion falla, la cuenta queda borrada igual', async () => {
+      mockQuitarAsignaciones.mockRejectedValue(new Error('Firestore no disponible'));
+
+      const result = await deletePortfolioAccount(CONTEXT, PAYLOAD);
+
+      expect(result.success).toBe(true);
+      expect(mockDocDelete).toHaveBeenCalled();
+    });
+
+    test('una cuenta ajena no llega a tocar las conexiones de IBKR', async () => {
+      mockAccountGet.mockResolvedValue({
+        exists: true,
+        data: () => ({ userId: 'otro-usuario', name: 'Ajena' }),
+      });
+
+      await expect(deletePortfolioAccount(CONTEXT, PAYLOAD)).rejects.toMatchObject({ code: 'permission-denied' });
+      expect(mockQuitarAsignaciones).not.toHaveBeenCalled();
     });
   });
 });

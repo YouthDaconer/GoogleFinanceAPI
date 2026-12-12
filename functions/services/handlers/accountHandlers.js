@@ -31,6 +31,8 @@ const {
 } = require('../helpers/balanceAdjustment');
 // HU 2.8: la base de un saldo sobrevive al cambio de moneda de referencia
 const { resolveBasisValuation } = require('../helpers/basisValuation');
+// HU 8.1: eliminar una cuenta vinculada a IBKR quita su asignacion (Escenario 10)
+const { quitarAsignacionesDeCuenta } = require('../ibkr/ibkrConnectionsRepository');
 
 const db = getFirestore();
 
@@ -605,6 +607,20 @@ async function deletePortfolioAccount(context, payload) {
       }
     } catch (cleanupError) {
       console.warn(`[accountHandlers][deletePortfolioAccount] Snapshot cleanup failed for account ${accountId}: ${cleanupError.message}`);
+    }
+
+    // HU 8.1 (Escenario 10): la cuenta deja de recibir su cuenta de IBKR. Si
+    // era la unica asignada, la conexion queda "sin cuentas asignadas", estado
+    // que la pantalla deriva sola. Va despues del borrado y no lo bloquea: una
+    // asignacion a una cuenta que ya no existe la pantalla la trata como sin
+    // asignar, y la HU 8.1 no lee ninguna operacion con ella.
+    try {
+      const quitadas = await quitarAsignacionesDeCuenta(userId, accountId);
+      if (quitadas > 0) {
+        console.log(`[accountHandlers][deletePortfolioAccount] Quitadas ${quitadas} asignaciones de IBKR de la cuenta ${accountId}`);
+      }
+    } catch (ibkrError) {
+      console.warn(`[accountHandlers][deletePortfolioAccount] No se pudo quitar la asignacion de IBKR de la cuenta ${accountId}: ${ibkrError.message}`);
     }
 
     // 5. Invalidar cache de distribución

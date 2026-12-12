@@ -13,11 +13,28 @@ const { getPlanFeatures } = require("../payment/planFeatures");
 
 const db = getFirestore();
 
+/**
+ * Las funciones efectivas de una suscripción.
+ *
+ * HU 8.1 (DT-1): la copia guardada en `subscription.features` se completa con
+ * las del plan vigente, igual que hace el navegador (`hooks/useSubscription.ts`).
+ * La copia se escribe al suscribirse, así que una función nueva del plan
+ * (`hasBrokerSync`) no está en la copia de quien ya era Pro: sin completarla,
+ * el servidor le negaría lo que la pantalla le ofrece. Lo que la copia sí trae
+ * manda, como hasta ahora.
+ *
+ * @param {object|undefined} subscription
+ * @returns {Promise<object>}
+ */
+async function effectiveFeaturesOf(subscription) {
+  const features = subscription?.features;
+  if (!features) return getPlanFeatures('free');
+  return { ...(await getPlanFeatures(subscription.planId || 'free')), ...features };
+}
+
 async function validateFeatureAccess(userId, featureKey) {
   const userDoc = await db.collection("userData").doc(userId).get();
-  const features = userDoc.data()?.subscription?.features;
-
-  const effectiveFeatures = features || (await getPlanFeatures("free"));
+  const effectiveFeatures = await effectiveFeaturesOf(userDoc.data()?.subscription);
 
   if (!effectiveFeatures[featureKey]) {
     throw new HttpsError(
@@ -47,4 +64,4 @@ async function validateQuantityLimit(userId, featureKey, collection, countFilter
   }
 }
 
-module.exports = { validateFeatureAccess, validateQuantityLimit };
+module.exports = { validateFeatureAccess, validateQuantityLimit, effectiveFeaturesOf };

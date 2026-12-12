@@ -742,6 +742,19 @@ exports.copilotAnalysisWorker = copilotAnalysisWorker;
 exports.scheduledCopilotWatchdog = scheduledCopilotWatchdog;
 
 /**
+ * HU 8.1: Conecto mi cuenta de Interactive Brokers a una cuenta de mi portafolio.
+ *
+ * - ibkrOperations: validar el token Flex contra IBKR, guardar la conexión con
+ *   el token cifrado (Cloud KMS), editar asignaciones y desconectar (onCall).
+ *
+ * No lee ni registra operaciones: eso llega con la HU 8.2.
+ *
+ * @see platform-docs/stories/8.1-conectar-cuenta-ibkr/refinamiento.md
+ */
+const { ibkrOperations } = require('./services/unified/ibkrOperations');
+exports.ibkrOperations = ibkrOperations;
+
+/**
  * HU 6.9.1: Las posiciones cerradas solo se recalculan si algo cambió.
  *
  * - transactionVersionOnWrite: sube `transactionVersions/{userId}.version` con

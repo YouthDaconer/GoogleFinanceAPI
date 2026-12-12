@@ -248,6 +248,8 @@ describe('getRateLimitConfig', () => {
       'getPreviousDayPerformance',
       // HU 6.15: el resto de la lista de posiciones de la distribución
       'getPortfolioDistributionHoldings',
+      // HU 8.1: conexión con Interactive Brokers
+      'ibkrValidateConnection', 'ibkrSaveConnection', 'ibkrUpdateAssignments', 'ibkrDisconnect',
     ];
 
     expectedFunctions.forEach(fn => {
@@ -256,6 +258,6 @@ describe('getRateLimitConfig', () => {
       expect(RATE_LIMITS[fn].windowMs).toBe(60000);
     });
 
-    expect(Object.keys(RATE_LIMITS).length).toBe(40);
+    expect(Object.keys(RATE_LIMITS).length).toBe(44);
   });
 });

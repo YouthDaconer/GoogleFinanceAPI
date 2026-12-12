@@ -61,7 +61,7 @@ afterEach(() => {
 
 describe("Whop Webhook → Firestore integration flows", () => {
   describe("PAYMENT_SUCCEEDED → Pro Monthly", () => {
-    test("writes pro subscription with 21 features, subscriptionId, providerCustomerId, origin checkout", async () => {
+    test("writes pro subscription with 22 features, subscriptionId, providerCustomerId, origin checkout", async () => {
       const payload = {
         plan: { id: "plan_pro_monthly" },
         membership: { id: "mem_xxx", status: "active" },
@@ -90,7 +90,7 @@ describe("Whop Webhook → Firestore integration flows", () => {
       expect(writtenData.providerCustomerId).toBe("user_xxx");
       expect(writtenData.cardBrand).toBe("visa");
       expect(writtenData.cardLast4).toBe("4242");
-      expect(Object.keys(writtenData.features)).toHaveLength(21);
+      expect(Object.keys(writtenData.features)).toHaveLength(22);
       expect(writtenData.features).toEqual(PLAN_FEATURES_FALLBACK.pro);
       expect(mockSet.mock.calls[0][1]).toEqual({ merge: true });
     });
@@ -182,7 +182,7 @@ describe("Whop Webhook → Firestore integration flows", () => {
       const writtenData = mockSet.mock.calls[0][0].subscription;
       expect(writtenData.planId).toBe("free");
       expect(writtenData.status).toBe("active");
-      expect(Object.keys(writtenData.features)).toHaveLength(21);
+      expect(Object.keys(writtenData.features)).toHaveLength(22);
       expect(writtenData.features).toEqual(PLAN_FEATURES_FALLBACK.free);
       expect(writtenData.hasUsedTrial).toBe(true);
       expect(writtenData.trialStartedAt).toBe("2026-03-01T00:00:00.000Z");
@@ -322,7 +322,7 @@ describe("Lifetime flow", () => {
     expect(writtenData.status).toBe("active");
     expect(writtenData.currentPeriodEnd).toBeNull();
     expect(writtenData.purchasedAt).toBe("2026-04-06T12:00:00.000Z");
-    expect(Object.keys(writtenData.features)).toHaveLength(21);
+    expect(Object.keys(writtenData.features)).toHaveLength(22);
     expect(writtenData.features).toEqual(PLAN_FEATURES_FALLBACK.lifetime);
     expect(mockSet.mock.calls[0][1]).toEqual({ merge: true });
   });
@@ -583,7 +583,7 @@ describe("WHOP-010: Trial lifecycle", () => {
       expect(writtenData.subscriptionOrigin).toBe("trial");
       expect(writtenData.hasUsedTrial).toBe(true);
       expect(writtenData.trialStartedAt).toBe("2026-04-06T12:00:00.000Z");
-      expect(Object.keys(writtenData.features)).toHaveLength(21);
+      expect(Object.keys(writtenData.features)).toHaveLength(22);
       expect(mockSet.mock.calls[0][1]).toEqual({ merge: true });
     });
   });
@@ -651,7 +651,7 @@ describe("WHOP-010: Trial lifecycle", () => {
       expect(writtenData.subscriptionOrigin).toBe("trial");
       expect(writtenData.hasUsedTrial).toBe(true);
       expect(writtenData.trialStartedAt).toBe("2026-04-06T12:00:00.000Z");
-      expect(Object.keys(writtenData.features)).toHaveLength(21);
+      expect(Object.keys(writtenData.features)).toHaveLength(22);
       expect(mockSet.mock.calls[0][1]).toEqual({ merge: true });
     });
 
