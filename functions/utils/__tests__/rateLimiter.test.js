@@ -250,6 +250,8 @@ describe('getRateLimitConfig', () => {
       'getPortfolioDistributionHoldings',
       // HU 8.1: conexión con Interactive Brokers
       'ibkrValidateConnection', 'ibkrSaveConnection', 'ibkrUpdateAssignments', 'ibkrDisconnect',
+      // HU 8.2.1: leer y ver las operaciones de IBKR
+      'ibkrStartRead', 'ibkrListReadTrades',
     ];
 
     expectedFunctions.forEach(fn => {
@@ -258,6 +260,6 @@ describe('getRateLimitConfig', () => {
       expect(RATE_LIMITS[fn].windowMs).toBe(60000);
     });
 
-    expect(Object.keys(RATE_LIMITS).length).toBe(44);
+    expect(Object.keys(RATE_LIMITS).length).toBe(46);
   });
 });

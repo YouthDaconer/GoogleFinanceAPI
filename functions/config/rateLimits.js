@@ -47,6 +47,10 @@ const RATE_LIMITS = {
   ibkrSaveConnection: { limit: 10, windowMs: 60000 },
   ibkrUpdateAssignments: { limit: 10, windowMs: 60000 },
   ibkrDisconnect: { limit: 10, windowMs: 60000 },
+  // HU 8.2.1: una lectura a la vez por conexión ya la frena el servidor
+  // (RN-8.2.1-B); ver lo leído pasa páginas, así que admite más.
+  ibkrStartRead: { limit: 10, windowMs: 60000 },
+  ibkrListReadTrades: { limit: 60, windowMs: 60000 },
 
   // ═══════════════════════════════════════════════════════════════
   // 🟡 Operaciones de Lectura

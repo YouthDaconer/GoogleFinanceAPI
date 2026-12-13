@@ -755,6 +755,21 @@ const { ibkrOperations } = require('./services/unified/ibkrOperations');
 exports.ibkrOperations = ibkrOperations;
 
 /**
+ * HU 8.2.1: Leo y veo mi último año de operaciones de Interactive Brokers.
+ *
+ * - ibkrOperations (acciones startRead, listReadTrades): poner en cola una
+ *   lectura y ver lo leído.
+ * - ibkrReadWorker: corre la lectura aunque el usuario cierre la página
+ *   (onDocumentWritten sobre ibkrReads/{connectionId}).
+ *
+ * No registra ninguna transacción ni toca saldos.
+ *
+ * @see platform-docs/stories/8.2.1-leer-ultimo-ano-ibkr/refinamiento.md
+ */
+const { ibkrReadWorker } = require('./services/ibkr/ibkrReadWorker');
+exports.ibkrReadWorker = ibkrReadWorker;
+
+/**
  * HU 6.9.1: Las posiciones cerradas solo se recalculan si algo cambió.
  *
  * - transactionVersionOnWrite: sube `transactionVersions/{userId}.version` con

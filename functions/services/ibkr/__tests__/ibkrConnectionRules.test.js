@@ -161,3 +161,103 @@ describe('renovar — Escenario 8 (QA-15, QA-16)', () => {
       .toEqual([...actuales, { accountId: 'U5550001', portfolioAccountId: null }]);
   });
 });
+
+// ---------------------------------------------------------------------------
+// HU 8.2.1 — Reglas de la lectura
+// @see platform-docs/stories/8.2.1-leer-ultimo-ano-ibkr/qa.md (QA-05, QA-10, QA-11, QA-16)
+// ---------------------------------------------------------------------------
+
+const {
+  estadoDeConexion,
+  esUtilizable,
+  rangoDeLectura,
+  motivoDeFechaDesdeInvalida,
+  lecturaEnCurso,
+  cuentasNuevas,
+} = require('../ibkrConnectionRules');
+
+describe('estadoDeConexion en el servidor — HU 8.2.1 RN-8.2-J (QA-11)', () => {
+  const activas = new Set(['P1', 'P2']);
+  const c1 = (overrides = {}) => ({
+    expiresOn: '2027-11-27',
+    accounts: [{ accountId: 'U1234567', portfolioAccountId: 'P1' }, { accountId: 'U7654321', portfolioAccountId: 'P2' }],
+    ...overrides,
+  });
+  const estado = (conexion) => estadoDeConexion(conexion, { hoy: '2026-11-27', cuentasActivas: activas });
+
+  it.each([
+    ['activa', c1(), true],
+    ['porVencer', c1({ expiresOn: '2026-12-05' }), true],
+    ['requiereRenovar', c1({ expiresOn: '2026-11-26' }), false],
+    ['requiereRenovar', c1({ tokenRejectedAt: '2026-11-27T10:00:00.000Z' }), false],
+    ['sinCuentas', c1({ accounts: [{ accountId: 'U1234567', portfolioAccountId: null }] }), false],
+    ['sinCuentas', c1({ accounts: [{ accountId: 'U1234567', portfolioAccountId: 'P-BORRADA' }] }), false],
+  ])('%s → utilizable: %s', (esperado, conexion, utilizable) => {
+    expect(estado(conexion)).toBe(esperado);
+    expect(esUtilizable(estado(conexion))).toBe(utilizable);
+  });
+
+  it('DT-5: el token rechazado manda aunque el vencimiento esté lejos', () => {
+    expect(estado(c1({ expiresOn: '2027-11-27', tokenRejectedAt: '2026-11-27T10:00:00.000Z' }))).toBe('requiereRenovar');
+  });
+});
+
+describe('fecha «desde» — HU 8.2.1 RN-8.2.1-A (QA-05)', () => {
+  it('hoy 2026-11-27: propone 2026-08-29 y deja elegir del 2025-11-27 a hoy', () => {
+    expect(rangoDeLectura('2026-11-27')).toEqual({ min: '2025-11-27', max: '2026-11-27', propuesta: '2026-08-29' });
+  });
+
+  it.each([
+    ['2026-08-29', null],
+    ['2025-11-27', null],
+    ['2026-11-27', null],
+  ])('%s es válida', (desde, esperado) => {
+    expect(motivoDeFechaDesdeInvalida(desde, '2026-11-27')).toBe(esperado);
+  });
+
+  it('con un día de holgura por la zona del navegador, más allá se rechaza', () => {
+    expect(motivoDeFechaDesdeInvalida('2025-11-26', '2026-11-27')).toBeNull();
+    expect(motivoDeFechaDesdeInvalida('2025-11-25', '2026-11-27')).toMatch(/365 días/);
+    expect(motivoDeFechaDesdeInvalida('2026-11-28', '2026-11-27')).toBeNull();
+    expect(motivoDeFechaDesdeInvalida('2026-11-29', '2026-11-27')).toMatch(/posterior a hoy/);
+  });
+
+  it.each([[''], [null], ['27/11/2026'], ['2026-02-30']])('rechaza %s', (desde) => {
+    expect(motivoDeFechaDesdeInvalida(desde, '2026-11-27')).not.toBeNull();
+  });
+});
+
+describe('una lectura a la vez — HU 8.2.1 RN-8.2.1-B (QA-09, QA-10)', () => {
+  const pedida = Date.parse('2026-11-27T15:00:00.000Z');
+  const lectura = (status) => ({ status, requestedAt: '2026-11-27T15:00:00.000Z' });
+
+  it('en cola o leyendo bloquea', () => {
+    expect(lecturaEnCurso(lectura('enCola'), pedida + 10_000)).toBe(true);
+    expect(lecturaEnCurso(lectura('leyendo'), pedida + 60_000)).toBe(true);
+  });
+
+  it('QA-10 fila 2: a 1 minuto sigue en curso; fila 3: a 2 minutos ya no bloquea', () => {
+    expect(lecturaEnCurso(lectura('leyendo'), pedida + 60_000)).toBe(true);
+    expect(lecturaEnCurso(lectura('leyendo'), pedida + 120_000)).toBe(false);
+  });
+
+  it('terminada, fallida o sin lectura no bloquea', () => {
+    expect(lecturaEnCurso(lectura('terminada'), pedida)).toBe(false);
+    expect(lecturaEnCurso(lectura('fallida'), pedida)).toBe(false);
+    expect(lecturaEnCurso(null, pedida)).toBe(false);
+  });
+});
+
+describe('cuentas nuevas — HU 8.2.1 RN-8.2.1-E (QA-16)', () => {
+  it('U5550002 en la consulta y no en la conexión es nueva', () => {
+    const conexion = [{ accountId: 'U1234567' }, { accountId: 'U7654321' }];
+
+    expect(cuentasNuevas(conexion, ['U1234567', 'U7654321', 'U5550002'])).toEqual(['U5550002']);
+  });
+
+  it('marcada «no sincronizar», ya no es nueva', () => {
+    const conexion = [{ accountId: 'U1234567' }, { accountId: 'U5550002', portfolioAccountId: null }];
+
+    expect(cuentasNuevas(conexion, ['U1234567', 'U5550002'])).toEqual([]);
+  });
+});

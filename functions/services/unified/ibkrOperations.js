@@ -8,8 +8,12 @@
  * genere el informe (RN-8.1-D, código 1019). `maxInstances: 5` para no sumar
  * CPU a la cuota regional de Cloud Run (DT-6): la usan muy pocos usuarios.
  *
+ * HU 8.2.1 suma `startRead` (pone en cola una lectura; la corre
+ * `ibkrReadWorker`) y `listReadTrades` (lo leído, por páginas).
+ *
  * @module services/unified/ibkrOperations
  * @see platform-docs/stories/8.1-conectar-cuenta-ibkr/refinamiento.md (T7)
+ * @see platform-docs/stories/8.2.1-leer-ultimo-ano-ibkr/refinamiento.md (T8)
  */
 
 const { onCall, HttpsError } = require('firebase-functions/v2/https');
@@ -38,6 +42,8 @@ const ACTION_HANDLERS = {
   saveConnection: ibkrHandlers.saveConnection,
   updateAssignments: ibkrHandlers.updateAssignments,
   disconnect: ibkrHandlers.disconnect,
+  startRead: ibkrHandlers.startRead,
+  listReadTrades: ibkrHandlers.listReadTrades,
 };
 
 const VALID_ACTIONS = Object.keys(ACTION_HANDLERS);
@@ -52,6 +58,8 @@ const RATE_LIMIT_KEYS = {
   saveConnection: 'ibkrSaveConnection',
   updateAssignments: 'ibkrUpdateAssignments',
   disconnect: 'ibkrDisconnect',
+  startRead: 'ibkrStartRead',
+  listReadTrades: 'ibkrListReadTrades',
 };
 
 const ibkrOperations = onCall(FUNCTION_CONFIG, async (request) => {

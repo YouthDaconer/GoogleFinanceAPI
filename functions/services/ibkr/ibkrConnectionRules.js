@@ -6,12 +6,22 @@
  * dónde entre la petición (RN-8.1-E: «el servidor aplica la regla aunque la
  * petición no venga de la pantalla»).
  *
+ * La HU 8.2.1 añade las reglas de la lectura: estado de la conexión en el
+ * servidor, rango de la fecha «desde», una lectura a la vez y cuentas nuevas.
+ *
  * @module services/ibkr/ibkrConnectionRules
  * @see platform-docs/stories/8.1-conectar-cuenta-ibkr/refinamiento.md (T8)
+ * @see platform-docs/stories/8.2.1-leer-ultimo-ano-ibkr/refinamiento.md (T4)
  */
 
 const { DateTime } = require('luxon');
-const { ZONA } = require('./ibkrConfig');
+const {
+  ZONA,
+  DIAS_AVISO_VENCIMIENTO,
+  DIAS_MAXIMOS_LECTURA,
+  DIAS_LECTURA_PROPUESTA,
+  BLOQUEO_LECTURA_MS,
+} = require('./ibkrConfig');
 
 const FORMATO_FECHA = /^\d{4}-\d{2}-\d{2}$/;
 
@@ -156,10 +166,128 @@ function validarAsignaciones({ cuentasIbkr, asignaciones, cuentasDePortafolioAct
   return { errores, cuentas };
 }
 
+/** Estados de una lectura que todavía no terminó. */
+const LECTURA_EN_CURSO = ['enCola', 'leyendo'];
+
+/**
+ * Estado de una conexión para el servidor (RN-8.1-H, RN-8.2-J). Es el mismo
+ * orden que la pantalla (`lib/ibkrConnection.ts`), sin el plan: el plan lo
+ * comprueba antes `validateFeatureAccess`.
+ *
+ * Un *token* rechazado por IBKR (1012, 1015) deja la conexión en «requiere
+ * renovar» igual que un vencimiento (RN-8.2.1-C, DT-5).
+ *
+ * @param {{expiresOn: string, accounts?: Array<{portfolioAccountId: string|null}>, tokenRejectedAt?: string|null}} conexion
+ * @param {object} params
+ * @param {string} params.hoy - `YYYY-MM-DD` en la zona del proyecto.
+ * @param {Set<string>} params.cuentasActivas - Cuentas de portafolio activas del usuario.
+ * @returns {'requiereRenovar'|'porVencer'|'sinCuentas'|'activa'}
+ */
+function estadoDeConexion(conexion, { hoy, cuentasActivas }) {
+  if (conexion.tokenRejectedAt) return 'requiereRenovar';
+  const vence = DateTime.fromISO(String(conexion.expiresOn || ''), { zone: ZONA });
+  const dias = vence.isValid
+    ? Math.round(vence.diff(DateTime.fromISO(hoy, { zone: ZONA }), 'days').days)
+    : null;
+  if (dias !== null && dias < 0) return 'requiereRenovar';
+  if (dias !== null && dias <= DIAS_AVISO_VENCIMIENTO) return 'porVencer';
+  const asignadas = (conexion.accounts || [])
+    .filter((cuenta) => cuenta.portfolioAccountId && cuentasActivas.has(cuenta.portfolioAccountId));
+  if (asignadas.length === 0) return 'sinCuentas';
+  return 'activa';
+}
+
+/**
+ * ¿Se puede leer o ver lo leído? Solo activa o por vencer (RN-8.2-J).
+ *
+ * @param {string} estado
+ * @returns {boolean}
+ */
+function esUtilizable(estado) {
+  return estado === 'activa' || estado === 'porVencer';
+}
+
+/**
+ * Las fechas «desde» que se pueden elegir (RN-8.2.1-A).
+ *
+ * @param {string} hoy - `YYYY-MM-DD` en la zona del proyecto.
+ * @returns {{min: string, max: string, propuesta: string}}
+ */
+function rangoDeLectura(hoy) {
+  const base = DateTime.fromISO(hoy, { zone: ZONA });
+  return {
+    min: base.minus({ days: DIAS_MAXIMOS_LECTURA }).toISODate(),
+    max: hoy,
+    propuesta: base.minus({ days: DIAS_LECTURA_PROPUESTA }).toISODate(),
+  };
+}
+
+/**
+ * ¿Es válida la fecha «desde»? (RN-8.2.1-A)
+ *
+ * La pantalla ofrece el rango en la fecha del navegador; el servidor cuenta en
+ * Nueva York y deja un día de holgura a cada lado, como con el vencimiento.
+ *
+ * @param {unknown} desde
+ * @param {string} hoy
+ * @returns {string|null} El motivo del rechazo, o `null` si es válida.
+ */
+function motivoDeFechaDesdeInvalida(desde, hoy) {
+  if (typeof desde !== 'string' || !FORMATO_FECHA.test(desde)) {
+    return 'La fecha «desde» debe tener el formato AAAA-MM-DD';
+  }
+  const fecha = DateTime.fromISO(desde, { zone: ZONA });
+  if (!fecha.isValid) {
+    return 'La fecha «desde» no es válida';
+  }
+  const { min, max } = rangoDeLectura(hoy);
+  if (fecha < DateTime.fromISO(min, { zone: ZONA }).minus({ days: 1 })) {
+    return `La fecha «desde» no puede ser anterior a ${DIAS_MAXIMOS_LECTURA} días`;
+  }
+  if (fecha > DateTime.fromISO(max, { zone: ZONA }).plus({ days: 1 })) {
+    return 'La fecha «desde» no puede ser posterior a hoy';
+  }
+  return null;
+}
+
+/**
+ * ¿Hay una lectura en curso que bloquea otra? Una lectura sin terminar deja
+ * de bloquear a los 2 minutos (RN-8.2.1-B): algo la interrumpió.
+ *
+ * @param {{status?: string, requestedAt?: string}|null} lectura
+ * @param {number} ahora - ms
+ * @returns {boolean}
+ */
+function lecturaEnCurso(lectura, ahora) {
+  if (!lectura || !LECTURA_EN_CURSO.includes(lectura.status)) return false;
+  const pedida = Date.parse(lectura.requestedAt);
+  return Number.isFinite(pedida) && ahora - pedida < BLOQUEO_LECTURA_MS;
+}
+
+/**
+ * Cuentas de la consulta que la conexión no conoce: quedan sin asignar y no
+ * se leen hasta que el usuario decida (RN-8.2.1-E).
+ *
+ * @param {Array<{accountId: string}>} cuentasDeLaConexion
+ * @param {string[]} cuentasDeLaConsulta
+ * @returns {string[]}
+ */
+function cuentasNuevas(cuentasDeLaConexion, cuentasDeLaConsulta) {
+  const conocidas = new Set((cuentasDeLaConexion || []).map((cuenta) => cuenta.accountId));
+  return (cuentasDeLaConsulta || []).filter((cuenta) => !conocidas.has(cuenta));
+}
+
 module.exports = {
   hoyEnZona,
   motivoDeVencimientoInvalido,
   asignacionesQueSePierden,
   conservarAsignaciones,
   validarAsignaciones,
+  LECTURA_EN_CURSO,
+  estadoDeConexion,
+  esUtilizable,
+  rangoDeLectura,
+  motivoDeFechaDesdeInvalida,
+  lecturaEnCurso,
+  cuentasNuevas,
 };

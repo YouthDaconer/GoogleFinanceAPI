@@ -5,11 +5,13 @@
  * un *token* por conexión saldría a unos US$60/mes con 1.000 usuarios
  * (FEAT-IBKR-001 F-7). Con KMS se paga la llave y las operaciones.
  *
- * En esta historia el *token* sólo se cifra: el guardado no se vuelve a usar
- * hasta la HU 8.2.1, que añadirá descifrar.
+ * La HU 8.1 lo cifra al guardar la conexión; la HU 8.2.1 lo descifra para
+ * leer las operaciones, solo en el servidor y solo durante la lectura
+ * (RN-8.2-L): el texto descifrado no se guarda ni se registra.
  *
  * @module services/ibkr/ibkrTokenVault
  * @see platform-docs/stories/8.1-conectar-cuenta-ibkr/refinamiento.md (T5)
+ * @see platform-docs/stories/8.2.1-leer-ultimo-ano-ibkr/refinamiento.md (T3)
  */
 
 const { nombreDeLlaveKms } = require('./ibkrConfig');
@@ -18,7 +20,7 @@ let cliente = null;
 
 /**
  * El cliente se crea al primer uso: cargarlo en frío añade arranque a todas
- * las funciones del archivo, y sólo lo necesita la validación.
+ * las funciones del archivo, y sólo lo necesitan la validación y la lectura.
  *
  * @returns {import('@google-cloud/kms').KeyManagementServiceClient}
  */
@@ -46,4 +48,16 @@ async function cifrarToken(token) {
   };
 }
 
-module.exports = { cifrarToken };
+/**
+ * @param {string} tokenCiphertext - El cifrado en base64 que guardó `cifrarToken`.
+ * @returns {Promise<string>} El *token*.
+ */
+async function descifrarToken(tokenCiphertext) {
+  const [respuesta] = await obtenerCliente().decrypt({
+    name: nombreDeLlaveKms(),
+    ciphertext: Buffer.from(String(tokenCiphertext), 'base64'),
+  });
+  return Buffer.from(respuesta.plaintext).toString('utf8');
+}
+
+module.exports = { cifrarToken, descifrarToken };

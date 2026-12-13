@@ -5,11 +5,15 @@
  */
 
 const mockEncrypt = jest.fn();
+const mockDecrypt = jest.fn();
 jest.mock('@google-cloud/kms', () => ({
-  KeyManagementServiceClient: jest.fn(() => ({ encrypt: (...args) => mockEncrypt(...args) })),
+  KeyManagementServiceClient: jest.fn(() => ({
+    encrypt: (...args) => mockEncrypt(...args),
+    decrypt: (...args) => mockDecrypt(...args),
+  })),
 }));
 
-const { cifrarToken } = require('../ibkrTokenVault');
+const { cifrarToken, descifrarToken } = require('../ibkrTokenVault');
 const { ultimos4, ocultarToken } = require('../ibkrRedaction');
 
 const TOKEN = '100000000000000000006666';
@@ -57,5 +61,17 @@ describe('redacción del token — HU 8.1 RN-8.1-F (QA-12)', () => {
 
   it('sin token conocido igual oculta el parámetro t=', () => {
     expect(ocultarToken('GetStatement?t=200000000000000000007777&q=1')).toBe('GetStatement?t=••••&q=1');
+  });
+});
+
+describe('descifrarToken — HU 8.2.1 (T3)', () => {
+  it('descifra con la llave ibkr-token el cifrado en base64 que guardó cifrarToken', async () => {
+    mockDecrypt.mockResolvedValue([{ plaintext: Buffer.from(TOKEN, 'utf8') }]);
+    const cifrado = Buffer.from('cifrado-opaco').toString('base64');
+
+    const token = await descifrarToken(cifrado);
+
+    expect(token).toBe(TOKEN);
+    expect(mockDecrypt).toHaveBeenCalledWith({ name: LLAVE, ciphertext: Buffer.from('cifrado-opaco') });
   });
 });

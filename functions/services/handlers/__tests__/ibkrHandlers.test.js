@@ -67,6 +67,8 @@ const firestoreFalso = {
     const borrados = [];
     return { delete: (ref) => borrados.push(ref), commit: async () => { for (const ref of borrados) await ref.delete(); } };
   },
+  // HU 8.2.1: desconectar borra la lectura de la conexión y sus operaciones.
+  recursiveDelete: async (ref) => { almacen.delete(ref.path); },
 };
 
 jest.mock('../../firebaseAdmin', () => ({ firestore: () => firestoreFalso }));
@@ -647,14 +649,19 @@ describe('HU 8.1 — validaciones pendientes', () => {
 });
 
 describe('HU 8.1 — router ibkrOperations', () => {
-  it('expone las cuatro acciones de la HU', () => {
-    expect(VALID_ACTIONS).toEqual(['validateConnection', 'saveConnection', 'updateAssignments', 'disconnect']);
+  it('expone las cuatro acciones de la HU 8.1 y las dos de la HU 8.2.1', () => {
+    expect(VALID_ACTIONS).toEqual([
+      'validateConnection', 'saveConnection', 'updateAssignments', 'disconnect', 'startRead', 'listReadTrades',
+    ]);
   });
 
   it('cada acción tiene su límite propio de IBKR', () => {
     VALID_ACTIONS.forEach((accion) => {
       expect(RATE_LIMIT_KEYS[accion]).toMatch(/^ibkr/);
-      expect(RATE_LIMITS[RATE_LIMIT_KEYS[accion]]).toEqual({ limit: 10, windowMs: 60000 });
+      expect(RATE_LIMITS[RATE_LIMIT_KEYS[accion]].windowMs).toBe(60000);
+    });
+    ['validateConnection', 'saveConnection', 'updateAssignments', 'disconnect', 'startRead'].forEach((accion) => {
+      expect(RATE_LIMITS[RATE_LIMIT_KEYS[accion]].limit).toBe(10);
     });
   });
 });

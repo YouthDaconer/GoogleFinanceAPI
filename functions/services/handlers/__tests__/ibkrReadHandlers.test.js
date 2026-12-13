@@ -1,0 +1,437 @@
+/**
+ * HU 8.2.1 — Poner en cola una lectura, ver lo leído y el ciclo de vida de lo
+ * leído al renovar, editar y desconectar.
+ *
+ * Firestore en memoria (el de `services/__tests__/support`); el plan se
+ * simula. `startRead` nunca habla con IBKR: eso lo hace el worker
+ * (`ibkrReadService.test.js`).
+ *
+ * @see platform-docs/stories/8.2.1-leer-ultimo-ano-ibkr/qa.md
+ */
+
+jest.mock('../../firebaseAdmin', () => ({
+  firestore: () => require('../../__tests__/support/firestoreEnMemoria').db,
+}));
+
+const mockPlanes = {};
+jest.mock('../../helpers/subscriptionValidator', () => ({
+  validateFeatureAccess: jest.fn(async (uid) => {
+    if (mockPlanes[uid] === 'free') {
+      // eslint-disable-next-line global-require
+      const { HttpsError } = require('firebase-functions/v2/https');
+      throw new HttpsError('permission-denied', 'Esta funcionalidad requiere un plan Pro activo.');
+    }
+  }),
+}));
+
+const mockObtenerInforme = jest.fn();
+jest.mock('../../ibkr/ibkrFlexClient', () => {
+  const real = jest.requireActual('../../ibkr/ibkrFlexClient');
+  return { ...real, obtenerInforme: (...args) => mockObtenerInforme(...args) };
+});
+
+const { HttpsError } = require('firebase-functions/v2/https');
+const { store } = require('../../__tests__/support/firestoreEnMemoria');
+const { startRead, listReadTrades, updateAssignments, saveConnection, disconnect } = require('../ibkrHandlers');
+const { guardarOperaciones } = require('../../ibkr/ibkrReadsRepository');
+const { hoyEnZona } = require('../../ibkr/ibkrConnectionRules');
+const { DateTime } = require('luxon');
+
+const UID = 'u-pro';
+const C1 = 'c1';
+const T_A = '100000000000000000006666';
+const ctx = (uid = UID) => ({ auth: { uid } });
+const doc = (ruta) => store.docs.get(ruta);
+
+/** Una fecha relativa a hoy en Nueva York, como cuenta el servidor. */
+const diasAtras = (dias) => DateTime.fromISO(hoyEnZona()).minus({ days: dias }).toISODate();
+
+function sembrar({ accounts, expiresOn, extra = {}, uid = UID } = {}) {
+  store.docs.set('portfolioAccounts/P1', { userId: uid, name: 'Broker USD', isActive: true });
+  store.docs.set('portfolioAccounts/P2', { userId: uid, name: 'Broker EUR', isActive: true });
+  store.docs.set(`ibkrConnections/${uid}`, {
+    userId: uid,
+    connections: {
+      [C1]: {
+        queryId: '900001',
+        tokenLast4: '6666',
+        expiresOn: expiresOn || DateTime.fromISO(hoyEnZona()).plus({ years: 1 }).toISODate(),
+        accounts: accounts || [
+          { accountId: 'U1234567', portfolioAccountId: 'P1' },
+          { accountId: 'U7654321', portfolioAccountId: 'P2' },
+        ],
+        createdAt: '2026-11-01T00:00:00.000Z',
+        ...extra,
+      },
+    },
+  });
+  store.docs.set(`ibkrSecrets/${C1}`, { userId: uid, tokenCiphertext: 'cifrado', kmsKey: 'llave' });
+}
+
+/** Una operación leída en el formato único. */
+const operacion = (tradeId, accountId, tradeDate, tradeTime = '10:00:00') => ({
+  tradeId, orderId: `o${tradeId}`, executionId: `e${tradeId}`, accountId, symbol: 'VOO', conid: '1', isin: 'US0',
+  listingExchange: 'ARCA', assetClass: 'STK', tradeDate, tradeTime, side: 'compra', quantity: 1, price: 512.4371,
+  currency: 'USD', commission: 1, commissionCurrency: 'USD', originalTradeId: null,
+});
+
+/** Las 7 operaciones de R-1 (T6 es de U7654321). */
+const R1 = [
+  operacion('4419382701', 'U1234567', '2026-11-24', '10:31:05'),
+  operacion('4419382702', 'U1234567', '2026-11-24', '10:31:06'),
+  operacion('4419382711', 'U1234567', '2026-11-03', '14:02:00'),
+  operacion('4419382712', 'U1234567', '2026-11-10', '11:02:00'),
+  operacion('4419382720', 'U1234567', '2026-11-12', '14:47:00'),
+  operacion('4419382730', 'U7654321', '2026-11-18', '09:05:00'),
+  operacion('4419382740', 'U1234567', '2026-11-20', '19:58:00'),
+];
+
+async function leerR1() {
+  await guardarOperaciones(C1, R1, '2026-11-27T16:00:00.000Z');
+  store.docs.set(`ibkrReads/${C1}`, {
+    userId: UID, connectionId: C1, readId: 'r0', status: 'terminada', from: '2026-08-29',
+    requestedAt: '2026-11-27T15:59:00.000Z', lastSuccess: { at: '2026-11-27T16:00:00.000Z', from: '2026-08-29', to: '2026-11-26', count: 7 },
+    accountsInQuery: ['U1234567', 'U7654321'], error: null,
+  });
+}
+
+async function rechazo(promesa) {
+  try {
+    await promesa;
+  } catch (error) {
+    return error;
+  }
+  throw new Error('se esperaba un rechazo');
+}
+
+beforeEach(() => {
+  store.docs.clear();
+  Object.keys(mockPlanes).forEach((uid) => delete mockPlanes[uid]);
+  mockObtenerInforme.mockReset();
+  sembrar();
+  jest.spyOn(console, 'log').mockImplementation(() => {});
+  jest.spyOn(console, 'warn').mockImplementation(() => {});
+});
+
+afterEach(() => jest.restoreAllMocks());
+
+// ---------------------------------------------------------------------------
+
+describe('startRead — HU 8.2.1 Escenario 1', () => {
+  it('pone la lectura en cola y responde al instante, sin hablar con IBKR', async () => {
+    const desde = diasAtras(90);
+
+    const { readId } = await startRead(ctx(), { connectionId: C1, from: desde });
+
+    expect(readId).toEqual(expect.any(String));
+    expect(doc(`ibkrReads/${C1}`)).toMatchObject({
+      userId: UID, connectionId: C1, readId, status: 'enCola', from: desde, error: null, lastSuccess: null,
+    });
+    expect(mockObtenerInforme).not.toHaveBeenCalled();
+  });
+
+  it('una lectura nueva conserva la última que terminó bien (RN-8.2.1-D)', async () => {
+    await leerR1();
+
+    await startRead(ctx(), { connectionId: C1, from: diasAtras(90) });
+
+    expect(doc(`ibkrReads/${C1}`).lastSuccess).toMatchObject({ from: '2026-08-29', count: 7 });
+    expect(doc(`ibkrReads/${C1}`).accountsInQuery).toEqual(['U1234567', 'U7654321']);
+  });
+
+  it('la respuesta no lleva el token', async () => {
+    const respuesta = await startRead(ctx(), { connectionId: C1, from: diasAtras(90) });
+
+    expect(JSON.stringify(respuesta)).not.toContain(T_A);
+  });
+});
+
+describe('startRead — fecha «desde» (Escenario 3, QA-05)', () => {
+  it.each([[365], [90], [0]])('hoy − %i días se acepta', async (dias) => {
+    await expect(startRead(ctx(), { connectionId: C1, from: diasAtras(dias) })).resolves.toHaveProperty('readId');
+  });
+
+  it.each([
+    ['más de un año atrás', () => diasAtras(367)],
+    ['pasado mañana', () => diasAtras(-2)],
+    ['vacía', () => ''],
+    ['sin formato', () => '27/11/2026'],
+  ])('%s se rechaza sin poner nada en cola', async (_caso, fecha) => {
+    const error = await rechazo(startRead(ctx(), { connectionId: C1, from: fecha() }));
+
+    expect(error).toBeInstanceOf(HttpsError);
+    expect(error.code).toBe('invalid-argument');
+    expect(error.details).toEqual({ causa: 'fechaDesdeInvalida' });
+    expect(doc(`ibkrReads/${C1}`)).toBeUndefined();
+  });
+});
+
+describe('startRead — una lectura a la vez (Escenario 7, QA-09, QA-10)', () => {
+  const pedidaHace = (ms, status = 'leyendo') => {
+    store.docs.set(`ibkrReads/${C1}`, {
+      userId: UID, connectionId: C1, readId: 'r-colgada', status, from: diasAtras(90),
+      requestedAt: new Date(Date.now() - ms).toISOString(),
+    });
+  };
+
+  it('QA-09: una segunda lectura (otra pestaña o petición directa) se rechaza', async () => {
+    await startRead(ctx(), { connectionId: C1, from: diasAtras(90) });
+
+    const error = await rechazo(startRead(ctx(), { connectionId: C1, from: diasAtras(90) }));
+
+    expect(error.code).toBe('failed-precondition');
+    expect(error.details).toEqual({ causa: 'lecturaEnCurso' });
+  });
+
+  it('QA-10 fila 2: una lectura colgada hace 1 minuto todavía bloquea', async () => {
+    pedidaHace(60_000);
+
+    const error = await rechazo(startRead(ctx(), { connectionId: C1, from: diasAtras(90) }));
+
+    expect(error.details).toEqual({ causa: 'lecturaEnCurso' });
+  });
+
+  it('QA-10 fila 3: a los 2 minutos se puede volver a leer', async () => {
+    pedidaHace(120_000);
+
+    const { readId } = await startRead(ctx(), { connectionId: C1, from: diasAtras(90) });
+
+    expect(doc(`ibkrReads/${C1}`)).toMatchObject({ readId, status: 'enCola' });
+  });
+
+  it('tras una lectura terminada o fallida se puede leer de nuevo', async () => {
+    pedidaHace(5_000, 'fallida');
+
+    await expect(startRead(ctx(), { connectionId: C1, from: diasAtras(90) })).resolves.toHaveProperty('readId');
+  });
+});
+
+describe('solo una conexión utilizable — Escenario 8 (QA-11)', () => {
+  it.each([
+    ['por vencer', { expiresOn: DateTime.fromISO(hoyEnZona()).plus({ days: 8 }).toISODate() }, true],
+    ['requiere renovar por vencimiento', { expiresOn: diasAtras(1) }, false],
+    ['requiere renovar por token rechazado', { extra: { tokenRejectedAt: '2026-11-27T10:00:00.000Z' } }, false],
+    ['sin cuentas asignadas', { accounts: [{ accountId: 'U1234567', portfolioAccountId: null }] }, false],
+  ])('%s → leer y ver permitidos: %s', async (_caso, opciones, permitido) => {
+    store.docs.clear();
+    sembrar(opciones);
+
+    const lectura = startRead(ctx(), { connectionId: C1, from: diasAtras(90) });
+    const ver = listReadTrades(ctx(), { connectionId: C1 });
+
+    if (permitido) {
+      await expect(lectura).resolves.toHaveProperty('readId');
+      await expect(ver).resolves.toHaveProperty('trades');
+    } else {
+      for (const promesa of [lectura, ver]) {
+        const error = await rechazo(promesa);
+        expect(error.code).toBe('failed-precondition');
+        expect(error.details.causa).toBe('conexionNoUtilizable');
+      }
+      expect(doc(`ibkrReads/${C1}`)).toBeUndefined();
+    }
+  });
+
+  it('en pausa por plan: leer y ver se rechazan por plan', async () => {
+    mockPlanes[UID] = 'free';
+
+    for (const promesa of [
+      startRead(ctx(), { connectionId: C1, from: diasAtras(90) }),
+      listReadTrades(ctx(), { connectionId: C1 }),
+    ]) {
+      const error = await rechazo(promesa);
+      expect(error.code).toBe('permission-denied');
+    }
+    expect(doc(`ibkrReads/${C1}`)).toBeUndefined();
+  });
+});
+
+describe('solo lo mío — Escenario 9 (QA-12)', () => {
+  beforeEach(leerR1);
+
+  it('U-OTRO no puede leer ni ver la conexión C1 de U-PRO', async () => {
+    store.docs.set('ibkrConnections/u-otro', { userId: 'u-otro', connections: {} });
+
+    for (const promesa of [
+      startRead(ctx('u-otro'), { connectionId: C1, from: diasAtras(90) }),
+      listReadTrades(ctx('u-otro'), { connectionId: C1 }),
+    ]) {
+      const error = await rechazo(promesa);
+      expect(error.code).toBe('not-found');
+    }
+    expect(doc(`ibkrReads/${C1}`).readId).toBe('r0');
+  });
+
+  it('U-NOAUT, fuera de la lista de publicación, se rechaza (RN-8.1-K)', async () => {
+    store.docs.set('featureRollouts/brokerSync', { allowedUids: ['u-otro'] });
+
+    const error = await rechazo(startRead(ctx(), { connectionId: C1, from: diasAtras(90) }));
+
+    expect(error.code).toBe('permission-denied');
+    expect(error.details).toEqual({ causa: 'noAutorizado' });
+  });
+});
+
+describe('listReadTrades — la vista (Escenarios 1 y 12, QA-01, QA-15)', () => {
+  it('sin lecturas: ninguna operación', async () => {
+    await expect(listReadTrades(ctx(), { connectionId: C1 })).resolves.toEqual({ trades: [], nextCursor: null, total: 0 });
+  });
+
+  it('QA-01: las 7, las más recientes primero (T1 y T2 arriba, T3 al final), con su cuenta de portafolio', async () => {
+    await leerR1();
+
+    const { trades, total, nextCursor } = await listReadTrades(ctx(), { connectionId: C1 });
+
+    expect(total).toBe(7);
+    expect(nextCursor).toBeNull();
+    expect(trades.map((t) => t.tradeId)).toEqual([
+      '4419382702', '4419382701', '4419382740', '4419382730', '4419382720', '4419382712', '4419382711',
+    ]);
+    expect(trades.find((t) => t.tradeId === '4419382730').portfolioAccountId).toBe('P2');
+    expect(trades[0]).not.toHaveProperty('sortKey');
+    expect(trades[0]).not.toHaveProperty('lastReadAt');
+  });
+
+  it('QA-15: con 120 operaciones se cargan por partes de 50, sin repetir ninguna', async () => {
+    const muchas = Array.from({ length: 120 }, (_, i) => operacion(`${5000 + i}`, 'U1234567', '2026-11-20', `10:${String(i % 60).padStart(2, '0')}:00`));
+    await guardarOperaciones(C1, muchas, '2026-11-27T16:00:00.000Z');
+
+    const primera = await listReadTrades(ctx(), { connectionId: C1 });
+    const segunda = await listReadTrades(ctx(), { connectionId: C1, cursor: primera.nextCursor });
+    const tercera = await listReadTrades(ctx(), { connectionId: C1, cursor: segunda.nextCursor });
+
+    expect([primera.trades.length, segunda.trades.length, tercera.trades.length]).toEqual([50, 50, 20]);
+    expect(primera.total).toBe(120);
+    expect(segunda.total).toBeUndefined();
+    expect(tercera.nextCursor).toBeNull();
+    const ids = [...primera.trades, ...segunda.trades, ...tercera.trades].map((t) => t.tradeId);
+    expect(new Set(ids).size).toBe(120);
+  });
+
+  it.each([[{ cursor: 5 }], [{ cursor: 'x'.repeat(101) }], [{ pageSize: 0 }], [{ pageSize: 101 }], [{ pageSize: 2.5 }]])(
+    'rechaza una página mal pedida %j',
+    async (extra) => {
+      const error = await rechazo(listReadTrades(ctx(), { connectionId: C1, ...extra }));
+
+      expect(error.code).toBe('invalid-argument');
+    },
+  );
+});
+
+describe('qué se ve — RN-8.2-A (QA-03)', () => {
+  beforeEach(leerR1);
+
+  it('fila 2: con U7654321 en «no sincronizar», T6 deja de mostrarse', async () => {
+    await updateAssignments(ctx(), {
+      connectionId: C1,
+      assignments: [{ accountId: 'U1234567', portfolioAccountId: 'P1' }, { accountId: 'U7654321', portfolioAccountId: null }],
+    });
+
+    const { trades, total } = await listReadTrades(ctx(), { connectionId: C1 });
+
+    expect(total).toBe(6);
+    expect(trades.map((t) => t.tradeId)).not.toContain('4419382730');
+  });
+
+  it('fila 3: al volver a asignarla, T6 reaparece sin leer de nuevo', async () => {
+    await updateAssignments(ctx(), {
+      connectionId: C1,
+      assignments: [{ accountId: 'U1234567', portfolioAccountId: 'P1' }, { accountId: 'U7654321', portfolioAccountId: null }],
+    });
+    await updateAssignments(ctx(), {
+      connectionId: C1,
+      assignments: [{ accountId: 'U1234567', portfolioAccountId: 'P1' }, { accountId: 'U7654321', portfolioAccountId: 'P2' }],
+    });
+
+    const { total } = await listReadTrades(ctx(), { connectionId: C1 });
+
+    expect(total).toBe(7);
+  });
+});
+
+describe('ciclo de vida de lo leído — Escenario 10, RN-8.2-K (QA-14)', () => {
+  beforeEach(leerR1);
+
+  it('renovar el token conserva lo leído y limpia el rechazo del token', async () => {
+    const conexiones = doc(`ibkrConnections/${UID}`);
+    conexiones.connections[C1].tokenRejectedAt = '2026-11-27T10:00:00.000Z';
+    store.docs.set(`ibkrConnections/${UID}`, conexiones);
+    store.docs.set('ibkrValidations/v-renovar', {
+      userId: UID, connectionId: C1, queryId: '900001', expiresOn: '2027-11-27', tokenCiphertext: 'cifrado-b', kmsKey: 'llave',
+      tokenLast4: '7777', accounts: ['U1234567', 'U7654321'], openPositionsIncluded: true, createdAt: new Date().toISOString(),
+    });
+
+    await saveConnection(ctx(), { validationId: 'v-renovar' });
+
+    expect(doc(`ibkrConnections/${UID}`).connections[C1].tokenRejectedAt).toBeUndefined();
+    expect((await listReadTrades(ctx(), { connectionId: C1 })).total).toBe(7);
+  });
+
+  it('editar asignaciones sin cambios conserva las 7', async () => {
+    await updateAssignments(ctx(), {
+      connectionId: C1,
+      assignments: [{ accountId: 'U1234567', portfolioAccountId: 'P1' }, { accountId: 'U7654321', portfolioAccountId: 'P2' }],
+    });
+
+    expect((await listReadTrades(ctx(), { connectionId: C1 })).total).toBe(7);
+  });
+
+  it('desconectar borra la lectura y sus operaciones, y nada más', async () => {
+    store.docs.set('transactions/tx1', { userId: UID, accountId: 'P1', amount: 3 });
+
+    await disconnect(ctx(), { connectionId: C1 });
+
+    expect([...store.docs.keys()].filter((ruta) => ruta.startsWith('ibkrReads/'))).toEqual([]);
+    expect(doc('transactions/tx1')).toEqual({ userId: UID, accountId: 'P1', amount: 3 });
+    expect(doc('portfolioAccounts/P1')).toBeDefined();
+  });
+
+  it('desconectar otra vez termina de borrar lo leído que quedó de un intento anterior', async () => {
+    store.docs.set(`ibkrConnections/${UID}`, { userId: UID, connections: {} });
+
+    await disconnect(ctx(), { connectionId: C1 });
+
+    expect(doc(`ibkrReads/${C1}`)).toBeUndefined();
+  });
+
+  it('otro usuario que pide desconectar C1 no borra lo leído de U-PRO', async () => {
+    store.docs.set('ibkrConnections/u-otro', { userId: 'u-otro', connections: {} });
+
+    await disconnect(ctx('u-otro'), { connectionId: C1 });
+
+    expect(doc(`ibkrReads/${C1}`)).toBeDefined();
+    expect((await listReadTrades(ctx(), { connectionId: C1 })).total).toBe(7);
+  });
+});
+
+describe('editar asignaciones con cuentas nuevas — RN-8.2.1-E (QA-16)', () => {
+  beforeEach(() => {
+    const conexiones = doc(`ibkrConnections/${UID}`);
+    conexiones.connections[C1].newAccounts = ['U5550002'];
+    store.docs.set(`ibkrConnections/${UID}`, conexiones);
+  });
+
+  it('paso 3: U5550002 se puede marcar «no sincronizar» y el aviso desaparece', async () => {
+    await updateAssignments(ctx(), {
+      connectionId: C1,
+      assignments: [
+        { accountId: 'U1234567', portfolioAccountId: 'P1' },
+        { accountId: 'U7654321', portfolioAccountId: 'P2' },
+        { accountId: 'U5550002', portfolioAccountId: null },
+      ],
+    });
+
+    const conexion = doc(`ibkrConnections/${UID}`).connections[C1];
+    expect(conexion.newAccounts).toEqual([]);
+    expect(conexion.accounts).toContainEqual({ accountId: 'U5550002', portfolioAccountId: null });
+  });
+
+  it('una cuenta que no vino en la consulta ni en la última lectura se sigue rechazando', async () => {
+    const error = await rechazo(updateAssignments(ctx(), {
+      connectionId: C1,
+      assignments: [{ accountId: 'U1234567', portfolioAccountId: 'P1' }, { accountId: 'U9999999', portfolioAccountId: null }],
+    }));
+
+    expect(error.code).toBe('invalid-argument');
+  });
+});

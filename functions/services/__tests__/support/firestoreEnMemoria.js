@@ -8,6 +8,9 @@
  * transacciones, consultas con `where`/`orderBy`/`limit`/`select` y un reloj
  * simulado en el que cada commit cuesta `clock.commitMs`.
  *
+ * La HU 8.2.1 añade lo que usan las lecturas de IBKR: `startAfter` sobre el
+ * campo ordenado, `count()` y `recursiveDelete`.
+ *
  * Uso en un test:
  *   const { clock: mockClock, store: mockStore, db: mockDb } = require('./support/firestoreEnMemoria');
  *   jest.mock('firebase-admin/firestore', () => require('./support/firestoreEnMemoria').firestoreModule);
@@ -127,13 +130,21 @@ function memMatches(path, data, [field, op, value]) {
   }
 }
 
-function memQuery(path, filters = [], order = null, max = null) {
+function memQuery(path, filters = [], order = null, max = null, after = undefined) {
   const query = {
-    where: (f, op, v) => memQuery(path, [...filters, [f, op, v]], order, max),
-    orderBy: (f, dir = 'asc') => memQuery(path, filters, [f, dir], max),
-    limit: (n) => memQuery(path, filters, order, n),
+    where: (f, op, v) => memQuery(path, [...filters, [f, op, v]], order, max, after),
+    orderBy: (f, dir = 'asc') => memQuery(path, filters, [f, dir], max, after),
+    limit: (n) => memQuery(path, filters, order, n, after),
+    // Solo con un orderBy: empieza después de ese valor del campo ordenado.
+    startAfter: (v) => memQuery(path, filters, order, max, v),
     select: () => query,
     doc: (id) => memDocRef(`${path}/${id}`),
+    count: () => ({
+      get: async () => {
+        const { size } = await memQuery(path, filters).get();
+        return { data: () => ({ count: size }) };
+      },
+    }),
     get: async () => {
       let entries = [...memStore.docs.entries()]
         .filter(([p]) => p.slice(0, p.lastIndexOf('/')) === path)
@@ -148,6 +159,9 @@ function memQuery(path, filters = [], order = null, max = null) {
             return a < b ? -1 : a > b ? 1 : 0;
           });
         if (dir === 'desc') entries.reverse();
+        if (after !== undefined) {
+          entries = entries.filter(([, d]) => (dir === 'desc' ? memField(d, f) < after : memField(d, f) > after));
+        }
       }
       if (max !== null) entries = entries.slice(0, max);
       const docs = entries.map(([p]) => memSnap(p));
@@ -184,6 +198,11 @@ const memDb = {
     return result;
   },
   getAll: async (...args) => args.filter((a) => a && a.__ref).map((r) => memSnap(r.path)),
+  recursiveDelete: async (ref) => {
+    for (const p of [...memStore.docs.keys()]) {
+      if (p === ref.path || p.startsWith(`${ref.path}/`)) memStore.docs.delete(p);
+    }
+  },
 };
 
 /** Lo que `firebase-admin/firestore` exporta y usan los módulos bajo prueba. */

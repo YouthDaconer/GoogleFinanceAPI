@@ -18,15 +18,26 @@
  * - `disconnect` borra la conexión y su secreto; solo exige ser el dueño, así
  *   que también se puede en pausa por plan (Escenario 12).
  *
+ * HU 8.2.1 — leer y ver las operaciones de IBKR:
+ * - `startRead` pone en cola una lectura y responde al instante; la corre
+ *   `ibkrReadWorker` (DT-1). Solo una a la vez por conexión (RN-8.2.1-B).
+ * - `listReadTrades` sirve lo leído por páginas, solo de las cuentas asignadas
+ *   ahora (RN-8.2-A, DT-4).
+ * - Las dos exigen la conexión activa o por vencer (RN-8.2-J).
+ * - `disconnect` borra también lo leído (Escenario 10).
+ *
  * @module services/handlers/ibkrHandlers
  * @see platform-docs/stories/8.1-conectar-cuenta-ibkr/refinamiento.md (T8)
+ * @see platform-docs/stories/8.2.1-leer-ultimo-ano-ibkr/refinamiento.md (T7)
  */
 
+const crypto = require('crypto');
 const { HttpsError } = require('firebase-functions/v2/https');
 const admin = require('../firebaseAdmin');
 const { validateFeatureAccess } = require('../helpers/subscriptionValidator');
 const { comprobarAutorizacion } = require('../ibkr/ibkrAccess');
 const repo = require('../ibkr/ibkrConnectionsRepository');
+const lecturasRepo = require('../ibkr/ibkrReadsRepository');
 const reglas = require('../ibkr/ibkrConnectionRules');
 const flex = require('../ibkr/ibkrFlexClient');
 const { leerInformeDeValidacion } = require('../ibkr/ibkrFlexReport');
@@ -269,6 +280,9 @@ async function saveConnection(context, payload) {
     }
 
     const ahora = new Date().toISOString();
+    // HU 8.2.1: la conexión se arma de nuevo, así que renovar limpia el rechazo
+    // del token (DT-5) y las cuentas nuevas, que ya vienen en la validación.
+    // Lo leído no se toca (RN-8.2-K).
     const conexion = {
       queryId: validacion.queryId,
       tokenLast4: validacion.tokenLast4,
@@ -332,8 +346,13 @@ async function updateAssignments(context, payload) {
     const otrasConexiones = Object.entries(conexiones)
       .filter(([id]) => id !== connectionId)
       .map(([, conexion]) => conexion);
+    // HU 8.2.1 (RN-8.2.1-E): las cuentas nuevas de la última lectura también
+    // se pueden asignar. Al guardar, el usuario ya decidió sobre ellas (asignada
+    // o «no sincronizar») y el aviso desaparece.
+    const conocidas = (actual.accounts || []).map((cuenta) => cuenta.accountId);
+    const nuevas = (actual.newAccounts || []).filter((cuenta) => !conocidas.includes(cuenta));
     const { errores, cuentas } = reglas.validarAsignaciones({
-      cuentasIbkr: (actual.accounts || []).map((cuenta) => cuenta.accountId),
+      cuentasIbkr: [...conocidas, ...nuevas],
       asignaciones: assignments,
       cuentasDePortafolioActivas: activas,
       otrasConexiones,
@@ -344,7 +363,10 @@ async function updateAssignments(context, payload) {
 
     tx.set(refConexiones, {
       userId: uid,
-      connections: { ...conexiones, [connectionId]: { ...actual, accounts: cuentas, updatedAt: new Date().toISOString() } },
+      connections: {
+        ...conexiones,
+        [connectionId]: { ...actual, accounts: cuentas, newAccounts: [], updatedAt: new Date().toISOString() },
+      },
     });
   });
 
@@ -382,8 +404,144 @@ async function disconnect(context, payload) {
     return true;
   });
 
+  // HU 8.2.1 (Escenario 10): lo leído se borra con la conexión. Si un intento
+  // anterior borró la conexión y no alcanzó a borrar lo leído, se termina aquí,
+  // siempre que la lectura sea del mismo usuario.
+  const lectura = await lecturasRepo.refLectura(connectionId).get();
+  if (desconectada || (lectura.exists && lectura.data().userId === uid)) {
+    await lecturasRepo.borrarLecturas(connectionId);
+  }
+
   console.log(`[ibkrHandlers][disconnect] userId: ${uid}, connectionId: ${connectionId}, desconectada: ${desconectada}`);
   return { connectionId, disconnected: desconectada };
+}
+
+/**
+ * La conexión del usuario, si es utilizable para leer o ver (RN-8.2-J), con
+ * las cuentas de IBKR asignadas ahora a una cuenta de portafolio activa.
+ *
+ * @param {string} uid
+ * @param {unknown} connectionId
+ * @returns {Promise<{conexion: object, asignadas: Map<string, string>}>}
+ *   `asignadas`: cuenta de IBKR → cuenta de portafolio.
+ */
+async function conexionUtilizable(uid, connectionId) {
+  if (typeof connectionId !== 'string' || !connectionId) {
+    throw entradaInvalida('Falta la conexión', { causa: 'conexionRequerida' });
+  }
+  // Solo se busca en el documento del propio usuario: una conexión ajena no
+  // existe para él (Escenario 9).
+  const conexion = (await repo.leerConexiones(uid))[connectionId];
+  if (!conexion) {
+    throw new HttpsError('not-found', 'La conexión no existe');
+  }
+  const activas = await repo.cuentasDePortafolioActivas(uid);
+  const estado = reglas.estadoDeConexion(conexion, { hoy: reglas.hoyEnZona(), cuentasActivas: activas });
+  if (!reglas.esUtilizable(estado)) {
+    throw new HttpsError(
+      'failed-precondition',
+      'La conexión no se puede usar para leer operaciones en su estado actual',
+      { causa: 'conexionNoUtilizable', estado },
+    );
+  }
+  const asignadas = new Map((conexion.accounts || [])
+    .filter((cuenta) => cuenta.portfolioAccountId && activas.has(cuenta.portfolioAccountId))
+    .map((cuenta) => [cuenta.accountId, cuenta.portfolioAccountId]));
+  return { conexion, asignadas };
+}
+
+/**
+ * Pone en cola una lectura de operaciones (Escenarios 1, 3, 7 y 8). La corre
+ * `ibkrReadWorker`; esta acción responde al instante.
+ *
+ * @param {{auth: {uid: string}}} context
+ * @param {{connectionId: string, from: string}} payload - `from`: `YYYY-MM-DD`.
+ * @returns {Promise<{readId: string}>}
+ */
+async function startRead(context, payload) {
+  const uid = context.auth.uid;
+  const { connectionId, from } = payload || {};
+
+  await comprobarAcceso(uid);
+  await conexionUtilizable(uid, connectionId);
+
+  const motivo = reglas.motivoDeFechaDesdeInvalida(from, reglas.hoyEnZona());
+  if (motivo) {
+    throw entradaInvalida(motivo, { causa: 'fechaDesdeInvalida' });
+  }
+
+  const ref = lecturasRepo.refLectura(connectionId);
+  const readId = crypto.randomUUID();
+  await admin.firestore().runTransaction(async (tx) => {
+    const snapshot = await tx.get(ref);
+    const actual = snapshot.exists ? snapshot.data() : null;
+    if (reglas.lecturaEnCurso(actual, Date.now())) {
+      throw new HttpsError(
+        'failed-precondition',
+        'Ya hay una lectura en curso para esta conexión. Espera a que termine.',
+        { causa: 'lecturaEnCurso' },
+      );
+    }
+    // Se conservan la última lectura buena y las cuentas de la consulta: una
+    // lectura que falle no las borra (RN-8.2.1-D).
+    tx.set(ref, {
+      lastSuccess: null,
+      accountsInQuery: [],
+      ...(actual || {}),
+      userId: uid,
+      connectionId,
+      readId,
+      status: 'enCola',
+      from,
+      requestedAt: new Date().toISOString(),
+      startedAt: null,
+      finishedAt: null,
+      error: null,
+    });
+  });
+
+  console.log(`[ibkrHandlers][startRead] userId: ${uid}, connectionId: ${connectionId}, readId: ${readId}, desde: ${from}`);
+  return { readId };
+}
+
+/** Tope de operaciones por página que puede pedir el navegador. */
+const PAGINA_MAXIMA = 100;
+
+/**
+ * Las operaciones leídas de una conexión, las más recientes primero y por
+ * páginas (Escenarios 1, 8, 9 y 12, RN-8.2-A).
+ *
+ * @param {{auth: {uid: string}}} context
+ * @param {{connectionId: string, cursor?: string|null, pageSize?: number}} payload
+ * @returns {Promise<{trades: object[], nextCursor: string|null, total?: number}>}
+ *   `total` solo en la primera página.
+ */
+async function listReadTrades(context, payload) {
+  const uid = context.auth.uid;
+  const { connectionId, cursor = null, pageSize = config.TAMANO_PAGINA } = payload || {};
+
+  await comprobarAcceso(uid);
+  const { asignadas } = await conexionUtilizable(uid, connectionId);
+
+  if (cursor !== null && (typeof cursor !== 'string' || cursor.length > 100)) {
+    throw entradaInvalida('El cursor de la página no es válido', { causa: 'cursorInvalido' });
+  }
+  if (!Number.isInteger(pageSize) || pageSize < 1 || pageSize > PAGINA_MAXIMA) {
+    throw entradaInvalida(`El tamaño de página debe estar entre 1 y ${PAGINA_MAXIMA}`, { causa: 'paginaInvalida' });
+  }
+
+  const cuentas = [...asignadas.keys()];
+  const pagina = await lecturasRepo.paginaDeOperaciones(connectionId, cuentas, { cursor, limite: pageSize });
+  const trades = pagina.operaciones.map((operacion) => {
+    const { sortKey, lastReadAt, ...datos } = operacion;
+    return { ...datos, portfolioAccountId: asignadas.get(operacion.accountId) || null };
+  });
+
+  const resultado = { trades, nextCursor: pagina.siguiente };
+  if (cursor === null) {
+    resultado.total = await lecturasRepo.contarOperaciones(connectionId, cuentas);
+  }
+  return resultado;
 }
 
 module.exports = {
@@ -391,4 +549,6 @@ module.exports = {
   saveConnection,
   updateAssignments,
   disconnect,
+  startRead,
+  listReadTrades,
 };

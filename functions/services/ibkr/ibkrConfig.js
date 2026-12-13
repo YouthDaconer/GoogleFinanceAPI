@@ -64,6 +64,38 @@ const VALIDEZ_VALIDACION_MS = 30 * 60 * 1000;
 /** Días antes del vencimiento en que empieza el aviso (RN-8.1-G). */
 const DIAS_AVISO_VENCIMIENTO = 15;
 
+/**
+ * HU 8.2.1 — Lectura de operaciones (RN-8.2.1-A, RN-8.2.1-B).
+ *
+ * - Una sola petición a IBKR cubre hasta 365 días: la fecha «desde» se elige
+ *   entre hoy − 365 y hoy, con hoy − 90 propuesto.
+ * - Una lectura interrumpida deja de bloquear a los 2 minutos: más que los
+ *   60 s de espera máxima del informe.
+ */
+const DIAS_MAXIMOS_LECTURA = 365;
+const DIAS_LECTURA_PROPUESTA = 90;
+const BLOQUEO_LECTURA_MS = 2 * 60 * 1000;
+
+/** Operaciones por página de la vista «Operaciones leídas de IBKR». */
+const TAMANO_PAGINA = 50;
+
+/** Escrituras por lote de Firestore (estándar §4.10). */
+const TAMANO_LOTE = 500;
+
+/**
+ * Por qué una lectura no guardó nada, además de las causas de IBKR
+ * (`CODIGOS_POR_CAUSA`). La pantalla traduce cada una con su qué hacer.
+ */
+const CAUSAS_DE_LECTURA = {
+  formatoNoXml: 'formatoNoXml',
+  consultaIncompleta: 'consultaIncompleta',
+  agrupadaPorOrden: 'agrupadaPorOrden',
+  periodoInsuficiente: 'periodoInsuficiente',
+  formatoDeFecha: 'formatoDeFecha',
+  conexionNoUtilizable: 'conexionNoUtilizable',
+  errorInterno: 'errorInterno',
+};
+
 /** Zona de las fechas del proyecto (estándar §4.10). */
 const ZONA = 'America/New_York';
 
@@ -149,6 +181,12 @@ module.exports = {
   SEPARACION_MINIMA_MS,
   VALIDEZ_VALIDACION_MS,
   DIAS_AVISO_VENCIMIENTO,
+  DIAS_MAXIMOS_LECTURA,
+  DIAS_LECTURA_PROPUESTA,
+  BLOQUEO_LECTURA_MS,
+  TAMANO_PAGINA,
+  TAMANO_LOTE,
+  CAUSAS_DE_LECTURA,
   ZONA,
   nombreDeLlaveKms,
   CODIGOS_POR_CAUSA,
