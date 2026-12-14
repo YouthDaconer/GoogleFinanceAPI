@@ -26,9 +26,14 @@
  * - Las dos exigen la conexión activa o por vencer (RN-8.2-J).
  * - `disconnect` borra también lo leído (Escenario 10).
  *
+ * HU 8.2.2 — `listReadTrades` devuelve el estado y los motivos de cada
+ * operación, filtra por estado y por cuenta de IBKR, y en la primera página
+ * trae el resumen por estado sin filtros (RN-8.2.2-C).
+ *
  * @module services/handlers/ibkrHandlers
  * @see platform-docs/stories/8.1-conectar-cuenta-ibkr/refinamiento.md (T8)
  * @see platform-docs/stories/8.2.1-leer-ultimo-ano-ibkr/refinamiento.md (T7)
+ * @see platform-docs/stories/8.2.2-operaciones-no-utilizables-ibkr/refinamiento.md (T4)
  */
 
 const crypto = require('crypto');
@@ -45,6 +50,7 @@ const presupuesto = require('../ibkr/ibkrRequestBudget');
 const boveda = require('../ibkr/ibkrTokenVault');
 const config = require('../ibkr/ibkrConfig');
 const { ultimos4, ocultarToken } = require('../ibkr/ibkrRedaction');
+const { ESTADOS, clasificacionDe } = require('../ibkr/ibkrTradeClassification');
 
 /** Los *tokens* Flex son alfanuméricos; el tope solo evita cuerpos absurdos. */
 const FORMATO_TOKEN = /^[A-Za-z0-9]{8,200}$/;
@@ -507,18 +513,49 @@ async function startRead(context, payload) {
 /** Tope de operaciones por página que puede pedir el navegador. */
 const PAGINA_MAXIMA = 100;
 
+/** Largo máximo de una cuenta de IBKR en el filtro (las reales tienen 8 o 9). */
+const CUENTA_MAXIMA = 20;
+
+/**
+ * Valida los filtros de la vista (HU 8.2.2, Escenario 4).
+ *
+ * @param {unknown} status
+ * @param {unknown} accountId
+ * @returns {{estado: string|null, cuenta: string|null}}
+ */
+function filtrosDeLaVista(status, accountId) {
+  const estado = status ?? null;
+  if (estado !== null && !Object.values(ESTADOS).includes(estado)) {
+    throw entradaInvalida('El filtro de estado no es válido', { causa: 'filtroInvalido' });
+  }
+  const cuenta = accountId ?? null;
+  if (cuenta !== null && (typeof cuenta !== 'string' || !cuenta || cuenta.length > CUENTA_MAXIMA)) {
+    throw entradaInvalida('El filtro de cuenta no es válido', { causa: 'filtroInvalido' });
+  }
+  return { estado, cuenta };
+}
+
 /**
  * Las operaciones leídas de una conexión, las más recientes primero y por
  * páginas (Escenarios 1, 8, 9 y 12, RN-8.2-A).
  *
+ * HU 8.2.2: cada operación sale con su estado y sus motivos (la guardada o,
+ * si se leyó antes de esta HU, la calculada al vuelo, DT-1). `status` y
+ * `accountId` filtran la lista y se combinan; una cuenta que no está asignada
+ * da una lista vacía. El resumen no depende de los filtros (RN-8.2.2-C).
+ *
  * @param {{auth: {uid: string}}} context
- * @param {{connectionId: string, cursor?: string|null, pageSize?: number}} payload
- * @returns {Promise<{trades: object[], nextCursor: string|null, total?: number}>}
- *   `total` solo en la primera página.
+ * @param {{connectionId: string, cursor?: string|null, pageSize?: number,
+ *   status?: string|null, accountId?: string|null}} payload
+ * @returns {Promise<{trades: object[], nextCursor: string|null, total?: number,
+ *   summary?: {total: number, lista: number, requiereRevision: number, noCompatible: number}}>}
+ *   `total` y `summary` solo en la primera página.
  */
 async function listReadTrades(context, payload) {
   const uid = context.auth.uid;
-  const { connectionId, cursor = null, pageSize = config.TAMANO_PAGINA } = payload || {};
+  const {
+    connectionId, cursor = null, pageSize = config.TAMANO_PAGINA, status, accountId,
+  } = payload || {};
 
   await comprobarAcceso(uid);
   const { asignadas } = await conexionUtilizable(uid, connectionId);
@@ -529,17 +566,30 @@ async function listReadTrades(context, payload) {
   if (!Number.isInteger(pageSize) || pageSize < 1 || pageSize > PAGINA_MAXIMA) {
     throw entradaInvalida(`El tamaño de página debe estar entre 1 y ${PAGINA_MAXIMA}`, { causa: 'paginaInvalida' });
   }
+  const { estado, cuenta } = filtrosDeLaVista(status, accountId);
 
   const cuentas = [...asignadas.keys()];
-  const pagina = await lecturasRepo.paginaDeOperaciones(connectionId, cuentas, { cursor, limite: pageSize });
+  // Una cuenta que ya no está asignada no muestra nada (QA-05).
+  const cuentasDeLaLista = cuenta === null ? cuentas : cuentas.filter((id) => id === cuenta);
+  const filtro = estado === null ? null : (operacion) => clasificacionDe(operacion).status === estado;
+  const pagina = await lecturasRepo.paginaDeOperaciones(
+    connectionId,
+    cuentasDeLaLista,
+    { cursor, limite: pageSize, filtro },
+  );
   const trades = pagina.operaciones.map((operacion) => {
     const { sortKey, lastReadAt, ...datos } = operacion;
-    return { ...datos, portfolioAccountId: asignadas.get(operacion.accountId) || null };
+    return {
+      ...datos,
+      ...clasificacionDe(operacion),
+      portfolioAccountId: asignadas.get(operacion.accountId) || null,
+    };
   });
 
   const resultado = { trades, nextCursor: pagina.siguiente };
   if (cursor === null) {
-    resultado.total = await lecturasRepo.contarOperaciones(connectionId, cuentas);
+    resultado.summary = await lecturasRepo.resumenDeOperaciones(connectionId, cuentas);
+    resultado.total = resultado.summary.total;
   }
   return resultado;
 }

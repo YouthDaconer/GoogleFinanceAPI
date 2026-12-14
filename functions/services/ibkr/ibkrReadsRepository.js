@@ -15,14 +15,19 @@
  *   borran.
  * - La vista se sirve por la callable (DT-4), que filtra por las cuentas
  *   asignadas **ahora** (RN-8.2-A). El filtro se hace en memoria al recorrer
- *   por `sortKey`, para no necesitar un índice compuesto.
+ *   por `sortKey`, para no necesitar un índice compuesto. Los filtros de la
+ *   HU 8.2.2 (estado y cuenta) se aplican igual (DT-3).
+ * - El resumen por estado cuenta con `count()` sobre `accountId in` y
+ *   `status ==`, que Firestore resuelve con los índices simples (DT-2).
  *
  * @module services/ibkr/ibkrReadsRepository
  * @see platform-docs/stories/8.2.1-leer-ultimo-ano-ibkr/refinamiento.md (T5)
+ * @see platform-docs/stories/8.2.2-operaciones-no-utilizables-ibkr/refinamiento.md (T3)
  */
 
 const admin = require('../firebaseAdmin');
 const { TAMANO_LOTE } = require('./ibkrConfig');
+const { ESTADOS } = require('./ibkrTradeClassification');
 
 const LECTURAS = 'ibkrReads';
 const OPERACIONES = 'trades';
@@ -98,11 +103,12 @@ async function guardarOperaciones(connectionId, operaciones, ahora) {
  *
  * @param {string} connectionId
  * @param {string[]} cuentas - Cuentas de IBKR asignadas ahora.
- * @param {{cursor?: string|null, limite: number}} opciones
+ * @param {{cursor?: string|null, limite: number, filtro?: (operacion: object) => boolean}} opciones
+ *   `filtro`: predicado opcional (estado, cuenta elegida — HU 8.2.2, DT-3).
  * @returns {Promise<{operaciones: object[], siguiente: string|null}>}
  *   `siguiente` es el cursor de la próxima página, o `null` si no hay más.
  */
-async function paginaDeOperaciones(connectionId, cuentas, { cursor = null, limite }) {
+async function paginaDeOperaciones(connectionId, cuentas, { cursor = null, limite, filtro = null }) {
   const asignadas = new Set(cuentas);
   const operaciones = [];
   if (asignadas.size === 0) return { operaciones, siguiente: null };
@@ -116,6 +122,7 @@ async function paginaDeOperaciones(connectionId, cuentas, { cursor = null, limit
     for (const doc of snapshot.docs) {
       const operacion = doc.data();
       if (!asignadas.has(operacion.accountId)) continue;
+      if (filtro && !filtro(operacion)) continue;
       if (operaciones.length === limite) {
         return { operaciones, siguiente: operaciones[operaciones.length - 1].sortKey };
       }
@@ -149,6 +156,49 @@ async function contarOperaciones(connectionId, cuentas) {
 }
 
 /**
+ * Cuántas operaciones leídas hay de las cuentas asignadas con un estado.
+ *
+ * @param {string} connectionId
+ * @param {string[]} cuentas
+ * @param {string} estado
+ * @returns {Promise<number>}
+ */
+async function contarConEstado(connectionId, cuentas, estado) {
+  let total = 0;
+  for (let inicio = 0; inicio < cuentas.length; inicio += MAXIMO_IN) {
+    const snapshot = await refOperaciones(connectionId)
+      .where('accountId', 'in', cuentas.slice(inicio, inicio + MAXIMO_IN))
+      .where('status', '==', estado)
+      .count()
+      .get();
+    total += snapshot.data().count;
+  }
+  return total;
+}
+
+/**
+ * El resumen por estado de todo lo leído de las cuentas asignadas, sin los
+ * filtros de la vista (RN-8.2.2-C).
+ *
+ * «Lista» es el total menos las otras dos: así cuentan como lista las
+ * operaciones leídas antes de la HU 8.2.2, que no tienen estado guardado
+ * hasta releer (DT-1).
+ *
+ * @param {string} connectionId
+ * @param {string[]} cuentas - Cuentas de IBKR asignadas ahora.
+ * @returns {Promise<{total: number, lista: number, requiereRevision: number, noCompatible: number}>}
+ */
+async function resumenDeOperaciones(connectionId, cuentas) {
+  if (cuentas.length === 0) return { total: 0, lista: 0, requiereRevision: 0, noCompatible: 0 };
+  const [total, requiereRevision, noCompatible] = await Promise.all([
+    contarOperaciones(connectionId, cuentas),
+    contarConEstado(connectionId, cuentas, ESTADOS.requiereRevision),
+    contarConEstado(connectionId, cuentas, ESTADOS.noCompatible),
+  ]);
+  return { total, lista: total - requiereRevision - noCompatible, requiereRevision, noCompatible };
+}
+
+/**
  * Borra la lectura de una conexión y todas sus operaciones leídas
  * (Escenario 10, RN-8.2-K). Idempotente.
  *
@@ -169,5 +219,6 @@ module.exports = {
   guardarOperaciones,
   paginaDeOperaciones,
   contarOperaciones,
+  resumenDeOperaciones,
   borrarLecturas,
 };

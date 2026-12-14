@@ -6,7 +6,11 @@
  * simula. `startRead` nunca habla con IBKR: eso lo hace el worker
  * (`ibkrReadService.test.js`).
  *
+ * HU 8.2.2 — El estado de cada operación, el resumen por estado y los
+ * filtros de la vista.
+ *
  * @see platform-docs/stories/8.2.1-leer-ultimo-ano-ibkr/qa.md
+ * @see platform-docs/stories/8.2.2-operaciones-no-utilizables-ibkr/qa.md
  */
 
 jest.mock('../../firebaseAdmin', () => ({
@@ -34,6 +38,7 @@ const { HttpsError } = require('firebase-functions/v2/https');
 const { store } = require('../../__tests__/support/firestoreEnMemoria');
 const { startRead, listReadTrades, updateAssignments, saveConnection, disconnect } = require('../ibkrHandlers');
 const { guardarOperaciones } = require('../../ibkr/ibkrReadsRepository');
+const { clasificarOperacion } = require('../../ibkr/ibkrTradeClassification');
 const { hoyEnZona } = require('../../ibkr/ibkrConnectionRules');
 const { DateTime } = require('luxon');
 
@@ -274,7 +279,12 @@ describe('solo lo mío — Escenario 9 (QA-12)', () => {
 
 describe('listReadTrades — la vista (Escenarios 1 y 12, QA-01, QA-15)', () => {
   it('sin lecturas: ninguna operación', async () => {
-    await expect(listReadTrades(ctx(), { connectionId: C1 })).resolves.toEqual({ trades: [], nextCursor: null, total: 0 });
+    await expect(listReadTrades(ctx(), { connectionId: C1 })).resolves.toEqual({
+      trades: [],
+      nextCursor: null,
+      total: 0,
+      summary: { total: 0, lista: 0, requiereRevision: 0, noCompatible: 0 },
+    });
   });
 
   it('QA-01: las 7, las más recientes primero (T1 y T2 arriba, T3 al final), con su cuenta de portafolio', async () => {
@@ -433,5 +443,158 @@ describe('editar asignaciones con cuentas nuevas — RN-8.2.1-E (QA-16)', () => 
     }));
 
     expect(error.code).toBe('invalid-argument');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// HU 8.2.2 — Estado, resumen y filtros
+// ---------------------------------------------------------------------------
+
+/** La lectura base de la 8.2.2: R-1 con T4 anulación, T5 opción y T6 con comisión en GBP. */
+const R1_CLASIFICABLE = R1.map((o) => {
+  if (o.tradeId === '4419382712') return { ...o, symbol: 'MSFT', originalTradeId: '4419382711' };
+  if (o.tradeId === '4419382720') return { ...o, symbol: 'AAPL 20DEC26 250 C', assetClass: 'OPT' };
+  if (o.tradeId === '4419382730') return { ...o, symbol: 'VUAA', commissionCurrency: 'GBP' };
+  return o;
+});
+
+/** Guarda la lectura base como lo hace el worker: con su estado (RN-8.2.2-B). */
+async function leerBase822({ conEstado = true } = {}) {
+  const operaciones = conEstado
+    ? R1_CLASIFICABLE.map((o) => ({ ...o, ...clasificarOperacion(o) }))
+    : R1_CLASIFICABLE;
+  await guardarOperaciones(C1, operaciones, '2026-11-27T16:00:00.000Z');
+  store.docs.set(`ibkrReads/${C1}`, {
+    userId: UID, connectionId: C1, readId: 'r0', status: 'terminada', from: '2026-08-29',
+    requestedAt: '2026-11-27T15:59:00.000Z', lastSuccess: { at: '2026-11-27T16:00:00.000Z', from: '2026-08-29', to: '2026-11-26', count: 7 },
+    accountsInQuery: ['U1234567', 'U7654321'], error: null,
+  });
+}
+
+const ids = (trades) => trades.map((t) => t.tradeId).sort();
+
+describe('listReadTrades — cada operación con su estado (HU 8.2.2 Escenario 1, QA-01)', () => {
+  beforeEach(() => leerBase822());
+
+  it('resumen «Total 7 · Listas 4 · Requieren revisión 2 · No compatibles 1»', async () => {
+    const { summary, total } = await listReadTrades(ctx(), { connectionId: C1 });
+
+    expect(summary).toEqual({ total: 7, lista: 4, requiereRevision: 2, noCompatible: 1 });
+    expect(total).toBe(7);
+  });
+
+  it('cada fila trae el estado y el motivo de la tabla de datos base', async () => {
+    const { trades } = await listReadTrades(ctx(), { connectionId: C1 });
+    const porId = Object.fromEntries(trades.map((t) => [t.tradeId, t]));
+
+    expect(porId['4419382712']).toMatchObject({ status: 'requiereRevision', reasons: [{ code: 'anula', tradeId: '4419382711' }] });
+    expect(porId['4419382720']).toMatchObject({ status: 'noCompatible', reasons: [{ code: 'tipoDeActivo', assetClass: 'OPT' }] });
+    expect(porId['4419382730']).toMatchObject({
+      status: 'requiereRevision', reasons: [{ code: 'comisionEnOtraDivisa', currency: 'GBP' }],
+    });
+    ['4419382701', '4419382702', '4419382711', '4419382740'].forEach((tradeId) => {
+      expect(porId[tradeId]).toMatchObject({ status: 'lista', reasons: [] });
+    });
+  });
+
+  it('las páginas siguientes no traen el resumen', async () => {
+    const primera = await listReadTrades(ctx(), { connectionId: C1, pageSize: 3 });
+    const segunda = await listReadTrades(ctx(), { connectionId: C1, pageSize: 3, cursor: primera.nextCursor });
+
+    expect(primera.summary).toBeDefined();
+    expect(segunda.summary).toBeUndefined();
+  });
+});
+
+describe('listReadTrades — filtros por estado y cuenta (HU 8.2.2 Escenario 4, QA-04)', () => {
+  beforeEach(() => leerBase822());
+
+  const RESUMEN_BASE = { total: 7, lista: 4, requiereRevision: 2, noCompatible: 1 };
+
+  it.each([
+    ['Todos · Todas', {}, ['4419382701', '4419382702', '4419382711', '4419382712', '4419382720', '4419382730', '4419382740']],
+    ['Requiere revisión · Todas', { status: 'requiereRevision' }, ['4419382712', '4419382730']],
+    ['Todos · U•••4321', { accountId: 'U7654321' }, ['4419382730']],
+    ['Lista · U•••4567', { status: 'lista', accountId: 'U1234567' }, ['4419382701', '4419382702', '4419382711', '4419382740']],
+    ['No compatible · U•••4321', { status: 'noCompatible', accountId: 'U7654321' }, []],
+  ])('%s: las filas de la tabla y el resumen sin cambio', async (_caso, filtros, esperadas) => {
+    const { trades, summary } = await listReadTrades(ctx(), { connectionId: C1, ...filtros });
+
+    expect(ids(trades)).toEqual(esperadas);
+    expect(summary).toEqual(RESUMEN_BASE);
+  });
+
+  it('los filtros se mantienen al pedir la página siguiente', async () => {
+    const primera = await listReadTrades(ctx(), { connectionId: C1, status: 'lista', pageSize: 2 });
+    const segunda = await listReadTrades(ctx(), { connectionId: C1, status: 'lista', pageSize: 2, cursor: primera.nextCursor });
+
+    expect([...primera.trades, ...segunda.trades].every((t) => t.status === 'lista')).toBe(true);
+    expect(primera.trades.length + segunda.trades.length).toBe(4);
+    expect(segunda.nextCursor).toBeNull();
+  });
+
+  it.each([
+    [{ status: 'pendiente' }],
+    [{ status: 3 }],
+    [{ accountId: '' }],
+    [{ accountId: 7654321 }],
+    [{ accountId: 'U'.repeat(21) }],
+  ])('rechaza un filtro inválido %j con filtroInvalido', async (filtros) => {
+    const error = await rechazo(listReadTrades(ctx(), { connectionId: C1, ...filtros }));
+
+    expect(error.code).toBe('invalid-argument');
+    expect(error.details).toEqual({ causa: 'filtroInvalido' });
+  });
+
+  it('filtros en null equivalen a no filtrar', async () => {
+    const { trades } = await listReadTrades(ctx(), { connectionId: C1, status: null, accountId: null });
+
+    expect(trades).toHaveLength(7);
+  });
+});
+
+describe('listReadTrades — el resumen solo cuenta las cuentas asignadas (HU 8.2.2 RN-8.2.2-C, QA-05)', () => {
+  beforeEach(async () => {
+    await leerBase822();
+    await updateAssignments(ctx(), {
+      connectionId: C1,
+      assignments: [{ accountId: 'U1234567', portfolioAccountId: 'P1' }, { accountId: 'U7654321', portfolioAccountId: null }],
+    });
+  });
+
+  it('con U7654321 en «no sincronizar»: «Total 6 · Listas 4 · Requieren revisión 1 · No compatibles 1»', async () => {
+    const { summary } = await listReadTrades(ctx(), { connectionId: C1 });
+
+    expect(summary).toEqual({ total: 6, lista: 4, requiereRevision: 1, noCompatible: 1 });
+  });
+
+  it('pedir la cuenta que ya no está asignada da una lista vacía, sin mostrar T6', async () => {
+    const { trades, summary } = await listReadTrades(ctx(), { connectionId: C1, accountId: 'U7654321' });
+
+    expect(trades).toEqual([]);
+    expect(summary.total).toBe(6);
+  });
+});
+
+describe('listReadTrades — operaciones leídas antes de la HU 8.2.2 (DT-1)', () => {
+  beforeEach(() => leerBase822({ conEstado: false }));
+
+  it('cada fila sale clasificada al vuelo', async () => {
+    const { trades } = await listReadTrades(ctx(), { connectionId: C1 });
+
+    expect(trades.find((t) => t.tradeId === '4419382720')).toMatchObject({ status: 'noCompatible' });
+    expect(trades.find((t) => t.tradeId === '4419382730')).toMatchObject({ status: 'requiereRevision' });
+  });
+
+  it('el filtro por estado usa la clasificación al vuelo', async () => {
+    const { trades } = await listReadTrades(ctx(), { connectionId: C1, status: 'requiereRevision' });
+
+    expect(ids(trades)).toEqual(['4419382712', '4419382730']);
+  });
+
+  it('el resumen las cuenta como «lista» hasta releer', async () => {
+    const { summary } = await listReadTrades(ctx(), { connectionId: C1 });
+
+    expect(summary).toEqual({ total: 7, lista: 7, requiereRevision: 0, noCompatible: 0 });
   });
 });

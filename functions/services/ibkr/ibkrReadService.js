@@ -16,6 +16,8 @@
  * 5. Guarda las operaciones de las cuentas asignadas desde la fecha elegida
  *    (RN-8.2-A, RN-8.2-G), y cierra la lectura con su resumen y las cuentas
  *    nuevas de la consulta (RN-8.2.1-D, RN-8.2.1-E).
+ *    HU 8.2.2: cada operación se guarda con su estado y sus motivos, que se
+ *    recalculan en cada lectura (RN-8.2.2-B).
  *
  * Ningún paso toca transacciones, activos ni saldos.
  *
@@ -24,6 +26,7 @@
  *
  * @module services/ibkr/ibkrReadService
  * @see platform-docs/stories/8.2.1-leer-ultimo-ano-ibkr/refinamiento.md (T6)
+ * @see platform-docs/stories/8.2.2-operaciones-no-utilizables-ibkr/refinamiento.md (T2)
  */
 
 const { DateTime } = require('luxon');
@@ -37,6 +40,7 @@ const reglas = require('./ibkrConnectionRules');
 const conexionesRepo = require('./ibkrConnectionsRepository');
 const lecturasRepo = require('./ibkrReadsRepository');
 const { ocultarToken } = require('./ibkrRedaction');
+const { clasificarOperacion } = require('./ibkrTradeClassification');
 
 const { CAUSAS_DE_LECTURA } = config;
 
@@ -269,8 +273,11 @@ function operacionesAGuardar(xml, desde, asignadas) {
     throw new LecturaFallida(CAUSAS_DE_LECTURA.periodoInsuficiente, { queryFrom: leido.periodo.desde });
   }
 
+  // RN-8.2.2-B: el estado se calcula con los datos de esta lectura; releer
+  // reemplaza el documento, así que nunca queda uno viejo.
   const operaciones = leido.operaciones
-    .filter((operacion) => asignadas.has(operacion.accountId) && operacion.tradeDate >= desde);
+    .filter((operacion) => asignadas.has(operacion.accountId) && operacion.tradeDate >= desde)
+    .map((operacion) => ({ ...operacion, ...clasificarOperacion(operacion) }));
 
   return { operaciones, periodo: leido.periodo, cuentas: leido.cuentas, sinIdentificador: leido.sinIdentificador };
 }

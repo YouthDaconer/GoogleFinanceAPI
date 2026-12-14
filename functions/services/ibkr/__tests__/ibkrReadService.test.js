@@ -461,6 +461,46 @@ describe('el token sigue siendo un secreto — HU 8.2.1 RN-8.2-L (QA-13)', () =>
   });
 });
 
+describe('cada operación se guarda con su estado — HU 8.2.2 (QA-01, RN-8.2.2-B)', () => {
+  it('R-1: T4 y T6 requieren revisión, T5 no es compatible y las otras cuatro están listas', async () => {
+    mockObtenerInforme.mockResolvedValue(informe(R1));
+
+    await leer();
+
+    const leidas = porId();
+    expect(leidas['4419382712']).toMatchObject({ status: 'requiereRevision', reasons: [{ code: 'anula', tradeId: '4419382711' }] });
+    expect(leidas['4419382720']).toMatchObject({ status: 'noCompatible', reasons: [{ code: 'tipoDeActivo', assetClass: 'OPT' }] });
+    expect(leidas['4419382730']).toMatchObject({
+      status: 'requiereRevision', reasons: [{ code: 'comisionEnOtraDivisa', currency: 'GBP' }],
+    });
+    ['4419382701', '4419382702', '4419382711', '4419382740'].forEach((tradeId) => {
+      expect(leidas[tradeId]).toMatchObject({ status: 'lista', reasons: [] });
+    });
+  });
+
+  it('QA-06: releer desde 2026-11-15 con T6 en USD y T7 en CAD recalcula los dos estados', async () => {
+    mockObtenerInforme.mockResolvedValue(informe(R1));
+    await leer();
+    const releido = R1.map((f) => {
+      if (f.tradeID === '4419382730') return { ...f, ibCommissionCurrency: 'USD' };
+      if (f.tradeID === '4419382740') return { ...f, ibCommissionCurrency: 'CAD' };
+      return f;
+    });
+    mockObtenerInforme.mockResolvedValue(informe(releido));
+
+    await leer('2026-11-15');
+
+    const leidas = porId();
+    expect(leidas['4419382730']).toMatchObject({ status: 'lista', reasons: [] });
+    expect(leidas['4419382740']).toMatchObject({
+      status: 'requiereRevision', reasons: [{ code: 'comisionEnOtraDivisa', currency: 'CAD' }],
+    });
+    // Las que la relectura no trae conservan el estado que tenían.
+    expect(leidas['4419382712'].status).toBe('requiereRevision');
+    expect(leidas['4419382720'].status).toBe('noCompatible');
+  });
+});
+
 describe('ibkrReadWorker — HU 8.2.1 DT-1', () => {
   it('escucha ibkrReads/{connectionId}, sin reintentos y con el token de servicio para el relevo', () => {
     expect(FUNCTION_CONFIG).toMatchObject({ document: 'ibkrReads/{connectionId}', retry: false, minInstances: 0 });
