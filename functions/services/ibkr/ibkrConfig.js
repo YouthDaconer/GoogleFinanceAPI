@@ -65,16 +65,23 @@ const VALIDEZ_VALIDACION_MS = 30 * 60 * 1000;
 const DIAS_AVISO_VENCIMIENTO = 15;
 
 /**
- * HU 8.2.1 — Lectura de operaciones (RN-8.2.1-A, RN-8.2.1-B).
+ * HU 8.2.3 — Lectura de operaciones en tramos (RN-8.2-B, RN-8.2-C).
  *
- * - Una sola petición a IBKR cubre hasta 365 días: la fecha «desde» se elige
- *   entre hoy − 365 y hoy, con hoy − 90 propuesto.
- * - Una lectura interrumpida deja de bloquear a los 2 minutos: más que los
- *   60 s de espera máxima del informe.
+ * - IBKR entrega como máximo 365 días por petición (`fd`/`td`): la lectura se
+ *   pide en tramos de 365 días contando los dos extremos.
+ * - El histórico disponible son 4 años calendario más el actual: la fecha
+ *   «desde» va del 1 de enero de cuatro años antes a hoy, con hoy − 90
+ *   propuesto.
+ * - Una lectura deja de bloquear 6 minutos después de su último avance (DT-3):
+ *   más que los 300 s que puede durar un tramo en el *worker*.
+ * - Entre peticiones de una lectura se espera cupo del presupuesto por *token*
+ *   hasta 70 s (DT-4): algo más que el minuto de la ventana de IBKR.
  */
-const DIAS_MAXIMOS_LECTURA = 365;
+const DIAS_POR_TRAMO = 365;
+const ANOS_DE_HISTORICO = 4;
 const DIAS_LECTURA_PROPUESTA = 90;
-const BLOQUEO_LECTURA_MS = 2 * 60 * 1000;
+const BLOQUEO_LECTURA_MS = 6 * 60 * 1000;
+const ESPERA_MAXIMA_CUPO_MS = 70 * 1000;
 
 /** Operaciones por página de la vista «Operaciones leídas de IBKR». */
 const TAMANO_PAGINA = 50;
@@ -93,6 +100,7 @@ const CAUSAS_DE_LECTURA = {
   periodoInsuficiente: 'periodoInsuficiente',
   formatoDeFecha: 'formatoDeFecha',
   conexionNoUtilizable: 'conexionNoUtilizable',
+  sinPlan: 'sinPlan',
   errorInterno: 'errorInterno',
 };
 
@@ -181,9 +189,11 @@ module.exports = {
   SEPARACION_MINIMA_MS,
   VALIDEZ_VALIDACION_MS,
   DIAS_AVISO_VENCIMIENTO,
-  DIAS_MAXIMOS_LECTURA,
+  DIAS_POR_TRAMO,
+  ANOS_DE_HISTORICO,
   DIAS_LECTURA_PROPUESTA,
   BLOQUEO_LECTURA_MS,
+  ESPERA_MAXIMA_CUPO_MS,
   TAMANO_PAGINA,
   TAMANO_LOTE,
   CAUSAS_DE_LECTURA,

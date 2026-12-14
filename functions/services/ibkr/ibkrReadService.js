@@ -1,35 +1,41 @@
 /**
- * HU 8.2.1 — Una lectura de operaciones de IBKR, de principio a fin.
+ * HU 8.2.1 / HU 8.2.3 — Un tramo de una lectura de operaciones de IBKR.
  *
- * La corre el worker (`ibkrReadWorker`) cuando `startRead` deja una lectura
- * en cola. No depende del navegador: si el usuario cierra la página, termina
- * igual (Escenario 7, DT-1).
+ * Una lectura cubre de la fecha «desde» a ayer, en tramos de hasta 365 días
+ * (RN-8.2-C). El *worker* (`ibkrReadWorker`) corre **un tramo por invocación**
+ * y deja el siguiente en cola, así que la lectura sigue aunque el usuario
+ * cierre la página y ninguna invocación se acerca a su tope de tiempo (DT-2).
+ * La lectura del último año de la HU 8.2.1 es el caso de un solo tramo.
  *
- * Pasos:
- * 1. Toma la lectura (`enCola` → `leyendo`) si sigue siendo la vigente.
- * 2. Vuelve a comprobar que la conexión existe y es utilizable (RN-8.2-J).
- * 3. Descifra el *token* y pide el informe con el cliente de la HU 8.1: una
- *    sola consulta, el presupuesto por *token* y sin reintentos tras 1018 o
- *    1025 (RN-8.2.1-B, RN-8.2.1-C).
- * 4. Lee **todo** el informe antes de escribir nada: si algo no sirve, no se
- *    guarda nada (RN-8.2.1-C, RN-8.2-D, DT-2, DT-3).
- * 5. Guarda las operaciones de las cuentas asignadas desde la fecha elegida
- *    (RN-8.2-A, RN-8.2-G), y cierra la lectura con su resumen y las cuentas
- *    nuevas de la consulta (RN-8.2.1-D, RN-8.2.1-E).
- *    HU 8.2.2: cada operación se guarda con su estado y sus motivos, que se
- *    recalculan en cada lectura (RN-8.2.2-B).
+ * Pasos de un tramo:
+ * 1. Lo toma (`enCola` → `leyendo`) si sigue siendo el vigente.
+ * 2. Tramo 0: comprueba la conexión (RN-8.2-J) y guarda la instantánea con el
+ *    *token* cifrado, la consulta y las cuentas asignadas. Los demás tramos
+ *    usan esa instantánea: renovar o editar no cambian la lectura en curso
+ *    (RN-8.2.3-C, DT-5).
+ * 3. Comprueba el plan en cada tramo: sin él, la lectura se detiene
+ *    (RN-8.2.3-C, DT-8).
+ * 4. Pide el informe del tramo con su periodo (`fd`/`td`), esperando cupo del
+ *    presupuesto por *token* (DT-1, DT-4). Sin reintentos tras 1018 o 1025.
+ * 5. Lee **todo** el informe antes de escribir nada (RN-8.2-D) y guarda las
+ *    operaciones por `Trade ID`, sin duplicar (RN-8.2-G). Cada operación con su
+ *    estado y sus motivos (HU 8.2.2, RN-8.2.2-B).
+ * 6. Avanza al siguiente tramo, o cierra la lectura como completa con su
+ *    resumen (RN-8.2-H, DT-9).
  *
- * Ningún paso toca transacciones, activos ni saldos.
+ * Si un tramo falla, la lectura termina `incompleta` (conserva lo leído) o
+ * `fallida` («rechazada»), según `desenlaceDelFallo` (RN-8.2.3-A, DT-6).
  *
- * El *token* descifrado solo vive en memoria durante el paso 3: no se guarda,
- * no se registra y no viaja en ningún error (RN-8.2-L).
+ * Ningún paso toca transacciones, activos ni saldos. El *token* descifrado
+ * solo vive en memoria durante el paso 4: no se guarda, no se registra y no
+ * viaja en ningún error (RN-8.2-L).
  *
  * @module services/ibkr/ibkrReadService
  * @see platform-docs/stories/8.2.1-leer-ultimo-ano-ibkr/refinamiento.md (T6)
  * @see platform-docs/stories/8.2.2-operaciones-no-utilizables-ibkr/refinamiento.md (T2)
+ * @see platform-docs/stories/8.2.3-historico-completo-ibkr/refinamiento.md (T6)
  */
 
-const { DateTime } = require('luxon');
 const admin = require('../firebaseAdmin');
 const config = require('./ibkrConfig');
 const flex = require('./ibkrFlexClient');
@@ -37,6 +43,7 @@ const { leerOperaciones } = require('./ibkrFlexReport');
 const presupuesto = require('./ibkrRequestBudget');
 const boveda = require('./ibkrTokenVault');
 const reglas = require('./ibkrConnectionRules');
+const acceso = require('./ibkrAccess');
 const conexionesRepo = require('./ibkrConnectionsRepository');
 const lecturasRepo = require('./ibkrReadsRepository');
 const { ocultarToken } = require('./ibkrRedaction');
@@ -48,7 +55,7 @@ const { CAUSAS_DE_LECTURA } = config;
 const CAUSAS_TOKEN_RECHAZADO = ['tokenVencido', 'tokenInvalido'];
 
 /**
- * Un fallo que termina la lectura sin guardar nada.
+ * Un fallo que detiene la lectura en este tramo.
  */
 class LecturaFallida extends Error {
   /**
@@ -64,137 +71,58 @@ class LecturaFallida extends Error {
 }
 
 /**
- * Ayer en la zona del proyecto: IBKR publica las operaciones al cierre, así
- * que es el último día que una lectura puede traer (RN-8.2.1-A).
+ * ¿Es este documento la lectura y el tramo que se están corriendo?
  *
- * @param {Date} ahora
- * @returns {string}
+ * @param {object|null} actual
+ * @param {{readId: string, chunkIndex: number}} lectura
+ * @returns {boolean}
  */
-function ayerEnZona(ahora) {
-  return DateTime.fromJSDate(ahora, { zone: config.ZONA }).minus({ days: 1 }).toISODate();
+function esElTramo(actual, { readId, chunkIndex }) {
+  return Boolean(actual) && actual.readId === readId && (actual.chunkIndex || 0) === chunkIndex;
 }
 
 /**
- * Pasa la lectura de `enCola` a `leyendo` si sigue siendo la vigente.
+ * Pasa el tramo de `enCola` a `leyendo` si sigue siendo el vigente. Los
+ * disparadores de Firestore pueden repetir un evento: la transacción hace que
+ * el mismo tramo se corra una sola vez (DT-2).
  *
- * @param {string} connectionId
- * @param {string} readId
+ * @param {object} lectura
  * @param {string} ahora - ISO
- * @returns {Promise<boolean>} `false` si otra lectura la reemplazó.
- */
-async function tomarLectura(connectionId, readId, ahora) {
-  const ref = lecturasRepo.refLectura(connectionId);
-  return admin.firestore().runTransaction(async (tx) => {
-    const snapshot = await tx.get(ref);
-    const lectura = snapshot.exists ? snapshot.data() : null;
-    if (!lectura || lectura.readId !== readId || lectura.status !== 'enCola') return false;
-    tx.set(ref, { ...lectura, status: 'leyendo', startedAt: ahora });
-    return true;
-  });
-}
-
-/**
- * ¿La lectura sigue siendo la vigente? Si pasaron los 2 minutos del bloqueo y
- * el usuario inició otra, esta no debe escribir encima (RN-8.2.1-B).
- *
- * @param {string} connectionId
- * @param {string} readId
  * @returns {Promise<boolean>}
  */
-async function sigueVigente(connectionId, readId) {
-  const snapshot = await lecturasRepo.refLectura(connectionId).get();
-  return snapshot.exists && snapshot.data().readId === readId;
-}
-
-/**
- * Cierra la lectura como fallida. Lo leído antes y la última lectura buena
- * quedan como estaban (QA-06). Con el *token* rechazado, la conexión pasa a
- * «requiere renovar» (RN-8.2.1-C).
- *
- * @param {object} lectura
- * @param {LecturaFallida} fallo
- * @param {string} ahora - ISO
- */
-async function cerrarComoFallida(lectura, fallo, ahora) {
-  const { userId, connectionId, readId } = lectura;
-  const refLectura = lecturasRepo.refLectura(connectionId);
-  const refConexiones = conexionesRepo.refConexiones(userId);
-  const tokenRechazado = CAUSAS_TOKEN_RECHAZADO.includes(fallo.causa);
-
-  await admin.firestore().runTransaction(async (tx) => {
-    const [lecturaSnap, conexionesSnap] = await Promise.all([tx.get(refLectura), tx.get(refConexiones)]);
-    const actual = lecturaSnap.exists ? lecturaSnap.data() : null;
-    if (!actual || actual.readId !== readId) return;
-
-    tx.set(refLectura, {
-      ...actual,
-      status: 'fallida',
-      finishedAt: ahora,
-      error: { causa: fallo.causa, ...fallo.extra },
-    });
-
-    const conexiones = conexionesRepo.conexionesDe(conexionesSnap);
-    if (tokenRechazado && conexiones[connectionId]) {
-      tx.set(refConexiones, {
-        userId,
-        connections: { ...conexiones, [connectionId]: { ...conexiones[connectionId], tokenRejectedAt: ahora } },
-      });
-    }
-  });
-}
-
-/**
- * Cierra la lectura como terminada, con su resumen (RN-8.2.1-D) y las cuentas
- * nuevas de la consulta en la conexión (RN-8.2.1-E).
- *
- * @param {object} lectura
- * @param {{hasta: string, cantidad: number, cuentasDeLaConsulta: string[]}} resultado
- * @param {string} ahora - ISO
- * @returns {Promise<boolean>} `false` si otra lectura la reemplazó.
- */
-async function cerrarComoTerminada(lectura, { hasta, cantidad, cuentasDeLaConsulta }, ahora) {
-  const { userId, connectionId, readId, from } = lectura;
-  const refLectura = lecturasRepo.refLectura(connectionId);
-  const refConexiones = conexionesRepo.refConexiones(userId);
-
+async function tomarTramo(lectura, ahora) {
+  const ref = lecturasRepo.refLectura(lectura.connectionId);
   return admin.firestore().runTransaction(async (tx) => {
-    const [lecturaSnap, conexionesSnap] = await Promise.all([tx.get(refLectura), tx.get(refConexiones)]);
-    const actual = lecturaSnap.exists ? lecturaSnap.data() : null;
-    if (!actual || actual.readId !== readId) return false;
-
-    tx.set(refLectura, {
-      ...actual,
-      status: 'terminada',
-      finishedAt: ahora,
-      error: null,
-      accountsInQuery: cuentasDeLaConsulta,
-      lastSuccess: { at: ahora, from, to: hasta, count: cantidad },
-    });
-
-    const conexiones = conexionesRepo.conexionesDe(conexionesSnap);
-    const conexion = conexiones[connectionId];
-    if (conexion) {
-      tx.set(refConexiones, {
-        userId,
-        connections: {
-          ...conexiones,
-          [connectionId]: { ...conexion, newAccounts: reglas.cuentasNuevas(conexion.accounts, cuentasDeLaConsulta) },
-        },
-      });
-    }
+    const snapshot = await tx.get(ref);
+    const actual = snapshot.exists ? snapshot.data() : null;
+    if (!esElTramo(actual, lectura) || actual.status !== 'enCola') return false;
+    tx.set(ref, { ...actual, status: 'leyendo', startedAt: actual.startedAt || ahora, heartbeatAt: ahora });
     return true;
   });
 }
 
 /**
- * La conexión de la lectura, si sigue existiendo y es utilizable.
+ * ¿El tramo sigue siendo el vigente? Si el usuario desconectó, o si la
+ * lectura dejó de avanzar y se inició otra, este tramo no debe escribir.
+ *
+ * @param {object} lectura
+ * @returns {Promise<boolean>}
+ */
+async function sigueVigente(lectura) {
+  const snapshot = await lecturasRepo.refLectura(lectura.connectionId).get();
+  return esElTramo(snapshot.exists ? snapshot.data() : null, lectura);
+}
+
+/**
+ * Tramo 0: la conexión debe ser utilizable (RN-8.2-J). Guarda la instantánea
+ * con la que correrán todos los tramos (DT-5).
  *
  * @param {object} lectura
  * @param {Date} ahora
- * @returns {Promise<{conexion: object, asignadas: Set<string>}>}
+ * @returns {Promise<{tokenCiphertext: string, queryId: string, assignedAccounts: string[], accountsInQuery: string[]}>}
  * @throws {LecturaFallida}
  */
-async function conexionUtilizable(lectura, ahora) {
+async function crearInstantanea(lectura, ahora) {
   const conexion = (await conexionesRepo.leerConexiones(lectura.userId))[lectura.connectionId];
   if (!conexion) throw new LecturaFallida(CAUSAS_DE_LECTURA.conexionNoUtilizable);
 
@@ -204,41 +132,66 @@ async function conexionUtilizable(lectura, ahora) {
     throw new LecturaFallida(CAUSAS_DE_LECTURA.conexionNoUtilizable, { estado });
   }
 
-  const asignadas = new Set((conexion.accounts || [])
-    .filter((cuenta) => cuenta.portfolioAccountId && cuentasActivas.has(cuenta.portfolioAccountId))
-    .map((cuenta) => cuenta.accountId));
-  return { conexion, asignadas };
-}
-
-/**
- * Descifra el *token* de la conexión y pide el informe a IBKR.
- *
- * @param {object} lectura
- * @param {object} conexion
- * @returns {Promise<string>} El XML del informe.
- * @throws {LecturaFallida}
- */
-async function pedirInforme(lectura, conexion) {
   const secreto = await conexionesRepo.refSecreto(lectura.connectionId).get();
   if (!secreto.exists || secreto.data().userId !== lectura.userId) {
     throw new LecturaFallida(CAUSAS_DE_LECTURA.conexionNoUtilizable);
   }
 
+  const instantanea = {
+    readId: lectura.readId,
+    tokenCiphertext: secreto.data().tokenCiphertext,
+    queryId: conexion.queryId,
+    assignedAccounts: (conexion.accounts || [])
+      .filter((cuenta) => cuenta.portfolioAccountId && cuentasActivas.has(cuenta.portfolioAccountId))
+      .map((cuenta) => cuenta.accountId),
+    accountsInQuery: [],
+  };
+  await lecturasRepo.refInstantanea(lectura.connectionId).set(instantanea);
+  return instantanea;
+}
+
+/**
+ * Tramos siguientes: la instantánea de esta lectura.
+ *
+ * @param {object} lectura
+ * @returns {Promise<object>}
+ * @throws {LecturaFallida}
+ */
+async function leerInstantanea(lectura) {
+  const snapshot = await lecturasRepo.refInstantanea(lectura.connectionId).get();
+  if (!snapshot.exists || snapshot.data().readId !== lectura.readId) {
+    throw new LecturaFallida(CAUSAS_DE_LECTURA.conexionNoUtilizable);
+  }
+  return snapshot.data();
+}
+
+/**
+ * Descifra el *token* de la instantánea y pide a IBKR el informe del tramo.
+ *
+ * @param {object} lectura
+ * @param {{tokenCiphertext: string, queryId: string}} instantanea
+ * @param {{desde: string, hasta: string}} tramo
+ * @param {{esperar?: (ms: number) => Promise<void>}} opciones
+ * @returns {Promise<string>} El XML del informe.
+ * @throws {LecturaFallida}
+ */
+async function pedirInforme(lectura, instantanea, tramo, { esperar }) {
   let token = null;
   try {
-    token = await boveda.descifrarToken(secreto.data().tokenCiphertext);
+    token = await boveda.descifrarToken(instantanea.tokenCiphertext);
     const tokenHash = presupuesto.hashDeToken(token);
     const respuesta = await flex.obtenerInforme({
       token,
-      queryId: conexion.queryId,
-      reservar: () => presupuesto.reservarPeticion(tokenHash),
+      queryId: instantanea.queryId,
+      periodo: tramo,
+      reservar: () => presupuesto.reservarConEspera(tokenHash, esperar ? { esperar } : {}),
     });
     if (respuesta.formato !== 'xml') throw new LecturaFallida(CAUSAS_DE_LECTURA.formatoNoXml);
     return respuesta.contenido;
   } catch (error) {
     if (error instanceof LecturaFallida) throw error;
     if (error instanceof flex.IbkrFlexError) {
-      console.warn(`[ibkrReadService] readId: ${lectura.readId}, IBKR rechazó: ${error.causa} (${error.codigoIbkr ?? '-'})${error.detalle ? ` [${error.detalle}]` : ''}`);
+      console.warn(`[ibkrReadService] readId: ${lectura.readId}, tramo ${lectura.chunkIndex}, IBKR rechazó: ${error.causa} (${error.codigoIbkr ?? '-'})${error.detalle ? ` [${error.detalle}]` : ''}`);
       throw new LecturaFallida(error.causa, { codigoIbkr: error.codigoIbkr ?? null });
     }
     console.error(`[ibkrReadService] readId: ${lectura.readId}, error al pedir el informe: ${error && error.name}: ${ocultarToken(error && error.message, token)}`);
@@ -250,12 +203,14 @@ async function pedirInforme(lectura, conexion) {
  * Lo que se guarda del informe, o por qué no se guarda nada.
  *
  * @param {string} xml
- * @param {string} desde - `YYYY-MM-DD` elegido por el usuario.
+ * @param {string} desde - `YYYY-MM-DD` elegido por el usuario: no se guarda nada anterior.
  * @param {Set<string>} asignadas - Cuentas de IBKR asignadas.
+ * @param {string} [periodoDesde] - Primer día que el informe debe cubrir (el
+ *   del tramo). Si IBKR ignorara `fd`, el informe empezaría después.
  * @returns {{operaciones: object[], periodo: {desde: string, hasta: string}|null, cuentas: string[], sinIdentificador: number}}
  * @throws {LecturaFallida}
  */
-function operacionesAGuardar(xml, desde, asignadas) {
+function operacionesAGuardar(xml, desde, asignadas, periodoDesde = desde) {
   const leido = leerOperaciones(xml);
 
   if (leido.faltantes.length > 0) {
@@ -267,9 +222,9 @@ function operacionesAGuardar(xml, desde, asignadas) {
   if (leido.formatoDeFechaInvalido) {
     throw new LecturaFallida(CAUSAS_DE_LECTURA.formatoDeFecha);
   }
-  // DT-2: si la consulta empieza después de la fecha elegida, lo leído estaría
-  // incompleto sin que el usuario lo sepa. Mejor no guardar nada y decirlo.
-  if (leido.periodo && leido.periodo.desde > desde) {
+  // DT-2 (HU 8.2.1): si el informe empieza después de lo pedido, lo leído
+  // estaría incompleto sin que el usuario lo sepa. Mejor no guardar nada.
+  if (leido.periodo && leido.periodo.desde > periodoDesde) {
     throw new LecturaFallida(CAUSAS_DE_LECTURA.periodoInsuficiente, { queryFrom: leido.periodo.desde });
   }
 
@@ -283,65 +238,269 @@ function operacionesAGuardar(xml, desde, asignadas) {
 }
 
 /**
- * Corre una lectura completa. Nunca lanza: todo fallo queda en la lectura.
+ * Deja el siguiente tramo en cola: la escritura dispara el *worker* (DT-2).
  *
- * @param {{userId: string, connectionId: string, readId: string, from: string}} lectura
- * @param {{ahora?: () => Date}} [opciones]
- * @returns {Promise<{desenlace: 'descartada'|'terminada'|'fallida', causa?: string, cantidad?: number}>}
+ * @param {object} lectura
+ * @param {{hasta: string|null, cantidad: number, cuentas: string[]}} avance - `hasta` es `null` si el tramo se saltó sin leer nada.
+ * @param {string} ahora - ISO
+ * @returns {Promise<boolean>} `false` si la lectura ya no es la vigente.
  */
-async function ejecutarLectura(lectura, { ahora = () => new Date() } = {}) {
-  const { userId, connectionId, readId, from } = lectura;
-  const prefijo = `[ibkrReadService] userId: ${userId}, connectionId: ${connectionId}, readId: ${readId}`;
+async function pasarAlSiguienteTramo(lectura, { hasta, cantidad, cuentas }, ahora) {
+  const refLectura = lecturasRepo.refLectura(lectura.connectionId);
+  const refInstantanea = lecturasRepo.refInstantanea(lectura.connectionId);
 
-  if (!(await tomarLectura(connectionId, readId, ahora().toISOString()))) {
-    console.log(`${prefijo}, descartada: ya no es la lectura vigente`);
+  return admin.firestore().runTransaction(async (tx) => {
+    const [lecturaSnap, instantaneaSnap] = await Promise.all([tx.get(refLectura), tx.get(refInstantanea)]);
+    const actual = lecturaSnap.exists ? lecturaSnap.data() : null;
+    if (!esElTramo(actual, lectura) || !instantaneaSnap.exists) return false;
+
+    const instantanea = instantaneaSnap.data();
+    tx.set(refInstantanea, { ...instantanea, accountsInQuery: unir(instantanea.accountsInQuery, cuentas) });
+    tx.set(refLectura, {
+      ...actual,
+      status: 'enCola',
+      chunkIndex: lectura.chunkIndex + 1,
+      readUntil: hasta,
+      count: (actual.count || 0) + cantidad,
+      heartbeatAt: ahora,
+    });
+    return true;
+  });
+}
+
+/**
+ * Cierra la lectura como completa, con su resumen (RN-8.2-H, DT-9) y las
+ * cuentas nuevas de la consulta en la conexión (RN-8.2.1-E). Borra la
+ * instantánea.
+ *
+ * @param {object} lectura
+ * @param {{hasta: string, cantidad: number, cuentas: string[], summary: object}} resultado
+ * @param {string} ahora - ISO
+ * @returns {Promise<number|null>} Las operaciones de toda la lectura, o `null`
+ *   si ya no es la vigente.
+ */
+async function cerrarComoCompleta(lectura, { hasta, cantidad, cuentas, summary }, ahora) {
+  const { userId, connectionId } = lectura;
+  const refLectura = lecturasRepo.refLectura(connectionId);
+  const refInstantanea = lecturasRepo.refInstantanea(connectionId);
+  const refConexiones = conexionesRepo.refConexiones(userId);
+
+  return admin.firestore().runTransaction(async (tx) => {
+    const [lecturaSnap, instantaneaSnap, conexionesSnap] = await Promise.all([
+      tx.get(refLectura), tx.get(refInstantanea), tx.get(refConexiones),
+    ]);
+    const actual = lecturaSnap.exists ? lecturaSnap.data() : null;
+    if (!esElTramo(actual, lectura)) return null;
+
+    const total = (actual.count || 0) + cantidad;
+    const cuentasDeLaConsulta = unir(instantaneaSnap.exists ? instantaneaSnap.data().accountsInQuery : [], cuentas);
+
+    tx.delete(refInstantanea);
+    tx.set(refLectura, {
+      ...actual,
+      status: 'terminada',
+      finishedAt: ahora,
+      heartbeatAt: ahora,
+      readUntil: hasta,
+      count: total,
+      error: null,
+      summary,
+      accountsInQuery: cuentasDeLaConsulta,
+      lastSuccess: { at: ahora, from: actual.from, to: hasta, count: total },
+    });
+
+    const conexiones = conexionesRepo.conexionesDe(conexionesSnap);
+    const conexion = conexiones[connectionId];
+    if (conexion) {
+      tx.set(refConexiones, {
+        userId,
+        connections: {
+          ...conexiones,
+          [connectionId]: { ...conexion, newAccounts: reglas.cuentasNuevas(conexion.accounts, cuentasDeLaConsulta) },
+        },
+      });
+    }
+    return total;
+  });
+}
+
+/**
+ * Cierra la lectura por un tramo fallido: `incompleta` (conserva lo leído y
+ * dice hasta dónde) o `fallida` («rechazada»), según `desenlaceDelFallo`. Con
+ * el *token* rechazado, la conexión pasa a «requiere renovar» (RN-8.2.3-A).
+ * Borra la instantánea.
+ *
+ * @param {object} lectura
+ * @param {LecturaFallida} fallo
+ * @param {string} ahora - ISO
+ * @returns {Promise<string|null>} El estado final, o `null` si ya no es la vigente.
+ */
+async function cerrarPorFallo(lectura, fallo, ahora) {
+  const { userId, connectionId, chunkIndex } = lectura;
+  const refLectura = lecturasRepo.refLectura(connectionId);
+  const refConexiones = conexionesRepo.refConexiones(userId);
+  const tokenRechazado = CAUSAS_TOKEN_RECHAZADO.includes(fallo.causa);
+  const estado = reglas.desenlaceDelFallo(fallo.causa, chunkIndex);
+
+  return admin.firestore().runTransaction(async (tx) => {
+    const [lecturaSnap, conexionesSnap] = await Promise.all([tx.get(refLectura), tx.get(refConexiones)]);
+    const actual = lecturaSnap.exists ? lecturaSnap.data() : null;
+    if (!esElTramo(actual, lectura)) return null;
+
+    tx.delete(lecturasRepo.refInstantanea(connectionId));
+    tx.set(refLectura, {
+      ...actual,
+      status: estado,
+      finishedAt: ahora,
+      heartbeatAt: ahora,
+      error: { causa: fallo.causa, ...fallo.extra },
+    });
+
+    const conexiones = conexionesRepo.conexionesDe(conexionesSnap);
+    if (tokenRechazado && conexiones[connectionId]) {
+      tx.set(refConexiones, {
+        userId,
+        connections: { ...conexiones, [connectionId]: { ...conexiones[connectionId], tokenRejectedAt: ahora } },
+      });
+    }
+    return estado;
+  });
+}
+
+/**
+ * @param {string[]} [a]
+ * @param {string[]} [b]
+ * @returns {string[]} Sin repetidos, en orden de aparición.
+ */
+function unir(a = [], b = []) {
+  return [...new Set([...(a || []), ...(b || [])])];
+}
+
+/**
+ * Corre un tramo de una lectura. Nunca lanza: todo fallo queda en la lectura.
+ *
+ * @param {{userId: string, connectionId: string, readId: string, from: string, to: string, chunkIndex: number, readUntil?: string|null}} lectura
+ * @param {{ahora?: () => Date, esperar?: (ms: number) => Promise<void>}} [opciones]
+ *   `esperar`: cómo se espera el cupo del presupuesto (los tests no duermen).
+ * @returns {Promise<{desenlace: 'descartada'|'siguiente'|'terminada'|'incompleta'|'fallida', causa?: string, cantidad?: number}>}
+ */
+async function ejecutarTramo(lectura, { ahora = () => new Date(), esperar } = {}) {
+  const { userId, connectionId, readId, chunkIndex } = lectura;
+  const prefijo = `[ibkrReadService] userId: ${userId}, connectionId: ${connectionId}, readId: ${readId}, tramo: ${chunkIndex}`;
+
+  if (!(await tomarTramo(lectura, ahora().toISOString()))) {
+    console.log(`${prefijo}, descartado: ya no es el tramo vigente`);
     return { desenlace: 'descartada' };
   }
 
   try {
-    const { conexion, asignadas } = await conexionUtilizable(lectura, ahora());
-    const xml = await pedirInforme(lectura, conexion);
-    const { operaciones, periodo, cuentas, sinIdentificador } = operacionesAGuardar(xml, from, asignadas);
+    const tramos = reglas.tramosDeLectura(lectura.from, lectura.to);
+    const tramo = tramos[chunkIndex];
+    if (!tramo) throw new LecturaFallida(CAUSAS_DE_LECTURA.errorInterno);
 
+    const instantanea = chunkIndex === 0 ? await crearInstantanea(lectura, ahora()) : await leerInstantanea(lectura);
+    if (!(await acceso.tienePlan(userId))) throw new LecturaFallida(CAUSAS_DE_LECTURA.sinPlan);
+
+    let xml;
+    try {
+      xml = await pedirInforme(lectura, instantanea, tramo, { esperar });
+    } catch (error) {
+      if (error instanceof LecturaFallida && reglas.saltarTramoSinExtracto(error.extra.codigoIbkr, lectura, tramos.length)) {
+        return saltarTramo(lectura, tramo, tramos.length, prefijo, ahora().toISOString());
+      }
+      throw error;
+    }
+    const { operaciones, periodo, cuentas, sinIdentificador } = operacionesAGuardar(
+      xml, lectura.from, new Set(instantanea.assignedAccounts), tramo.desde,
+    );
     if (sinIdentificador > 0) {
       console.warn(`${prefijo}, ${sinIdentificador} ejecuciones sin Trade ID no se guardaron`);
     }
 
-    if (!(await sigueVigente(connectionId, readId))) {
-      console.log(`${prefijo}, descartada antes de guardar: otra lectura la reemplazó`);
+    if (!(await sigueVigente(lectura))) {
+      console.log(`${prefijo}, descartado antes de guardar: la lectura ya no es la vigente`);
       return { desenlace: 'descartada' };
     }
+    const momento = ahora().toISOString();
+    await lecturasRepo.guardarOperaciones(connectionId, operaciones, momento);
 
-    const momento = ahora();
-    await lecturasRepo.guardarOperaciones(connectionId, operaciones, momento.toISOString());
-    const hasta = (periodo && periodo.hasta) || ayerEnZona(momento);
-    const cerrada = await cerrarComoTerminada(
-      lectura,
-      { hasta, cantidad: operaciones.length, cuentasDeLaConsulta: cuentas },
-      momento.toISOString(),
-    );
-    if (!cerrada) return { desenlace: 'descartada' };
+    const hasta = (periodo && periodo.hasta && periodo.hasta < tramo.hasta) ? periodo.hasta : tramo.hasta;
+    const avance = { hasta, cantidad: operaciones.length, cuentas };
+    const esElUltimo = chunkIndex === tramos.length - 1;
+    const resultado = esElUltimo
+      ? await cerrarComoCompleta(lectura, {
+        ...avance,
+        summary: await lecturasRepo.resumenDeOperaciones(connectionId, instantanea.assignedAccounts),
+      }, momento)
+      : await pasarAlSiguienteTramo(lectura, avance, momento);
 
-    console.log(`${prefijo}, terminada: ${operaciones.length} operaciones del ${from} al ${hasta}`);
-    return { desenlace: 'terminada', cantidad: operaciones.length };
+    if (resultado === null || resultado === false) {
+      await limpiarSiSeDesconecto(lectura, prefijo);
+      return { desenlace: 'descartada' };
+    }
+    if (!esElUltimo) {
+      console.log(`${prefijo}, ${operaciones.length} operaciones del ${tramo.desde} al ${hasta}; sigue el tramo ${chunkIndex + 1} de ${tramos.length}`);
+      return { desenlace: 'siguiente', cantidad: operaciones.length };
+    }
+    console.log(`${prefijo}, completa: ${resultado} operaciones del ${lectura.from} al ${hasta}`);
+    return { desenlace: 'terminada', cantidad: resultado };
   } catch (error) {
     const fallo = error instanceof LecturaFallida ? error : new LecturaFallida(CAUSAS_DE_LECTURA.errorInterno);
     if (!(error instanceof LecturaFallida)) {
       console.error(`${prefijo}, error inesperado: ${error && error.name}: ${error && error.message}`);
     }
+    let estado = null;
     try {
-      await cerrarComoFallida(lectura, fallo, ahora().toISOString());
+      estado = await cerrarPorFallo(lectura, fallo, ahora().toISOString());
     } catch (cierre) {
-      console.error(`${prefijo}, no se pudo cerrar como fallida: ${cierre && cierre.message}`);
+      console.error(`${prefijo}, no se pudo cerrar la lectura: ${cierre && cierre.message}`);
     }
-    console.log(`${prefijo}, fallida: ${fallo.causa}`);
-    return { desenlace: 'fallida', causa: fallo.causa };
+    if (!estado) return { desenlace: 'descartada' };
+    console.log(`${prefijo}, ${estado}: ${fallo.causa}`);
+    return { desenlace: estado, causa: fallo.causa };
   }
+}
+
+/**
+ * Un tramo anterior a la apertura de la cuenta: no hay nada que guardar, se
+ * pasa al siguiente sin marcar nada como leído (`saltarTramoSinExtracto`).
+ *
+ * @param {object} lectura
+ * @param {{desde: string, hasta: string}} tramo
+ * @param {number} totalDeTramos
+ * @param {string} prefijo
+ * @param {string} ahora - ISO
+ * @returns {Promise<{desenlace: 'siguiente'|'descartada', cantidad?: number}>}
+ */
+async function saltarTramo(lectura, tramo, totalDeTramos, prefijo, ahora) {
+  if (!(await pasarAlSiguienteTramo(lectura, { hasta: null, cantidad: 0, cuentas: [] }, ahora))) {
+    return { desenlace: 'descartada' };
+  }
+  console.log(`${prefijo}, IBKR no tiene extracto del ${tramo.desde} al ${tramo.hasta} (la cuenta aún no existía); sigue el tramo ${lectura.chunkIndex + 1} de ${totalDeTramos}`);
+  return { desenlace: 'siguiente', cantidad: 0 };
+}
+
+/**
+ * Si el usuario desconectó mientras se guardaba el tramo, lo recién guardado
+ * quedó sin lectura: se borra (RN-8.2.3-B). Si la lectura existe pero es otra
+ * (se inició una nueva), no se toca nada.
+ *
+ * @param {object} lectura
+ * @param {string} prefijo
+ */
+async function limpiarSiSeDesconecto(lectura, prefijo) {
+  const snapshot = await lecturasRepo.refLectura(lectura.connectionId).get();
+  if (snapshot.exists) {
+    console.log(`${prefijo}, descartado al cerrar: otra lectura la reemplazó`);
+    return;
+  }
+  await lecturasRepo.borrarLecturas(lectura.connectionId);
+  console.log(`${prefijo}, se desconectó durante el tramo: se borró lo leído`);
 }
 
 module.exports = {
   LecturaFallida,
   CAUSAS_TOKEN_RECHAZADO,
   operacionesAGuardar,
-  ejecutarLectura,
+  ejecutarTramo,
 };

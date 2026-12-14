@@ -19,10 +19,15 @@
  *   HU 8.2.2 (estado y cuenta) se aplican igual (DT-3).
  * - El resumen por estado cuenta con `count()` sobre `accountId in` y
  *   `status ==`, que Firestore resuelve con los índices simples (DT-2).
+ * - HU 8.2.3 (DT-5): `ibkrReads/{connectionId}/private/snapshot` guarda el
+ *   *token* cifrado, la consulta y las cuentas con que empezó una lectura de
+ *   varios tramos. No tiene `match` en `firestore.rules`, así que el cliente no
+ *   la ve; Desconectar la borra con todo lo demás (`recursiveDelete`).
  *
  * @module services/ibkr/ibkrReadsRepository
  * @see platform-docs/stories/8.2.1-leer-ultimo-ano-ibkr/refinamiento.md (T5)
  * @see platform-docs/stories/8.2.2-operaciones-no-utilizables-ibkr/refinamiento.md (T3)
+ * @see platform-docs/stories/8.2.3-historico-completo-ibkr/refinamiento.md (T6)
  */
 
 const admin = require('../firebaseAdmin');
@@ -45,6 +50,15 @@ function db() {
 /** @param {string} connectionId */
 function refLectura(connectionId) {
   return db().collection(LECTURAS).doc(connectionId);
+}
+
+/**
+ * La instantánea de la lectura en curso (HU 8.2.3, DT-5).
+ *
+ * @param {string} connectionId
+ */
+function refInstantanea(connectionId) {
+  return refLectura(connectionId).collection('private').doc('snapshot');
 }
 
 /** @param {string} connectionId */
@@ -213,6 +227,7 @@ module.exports = {
   LECTURAS,
   OPERACIONES,
   refLectura,
+  refInstantanea,
   refOperaciones,
   idDeOperacion,
   claveDeOrden,

@@ -30,10 +30,14 @@
  * operación, filtra por estado y por cuenta de IBKR, y en la primera página
  * trae el resumen por estado sin filtros (RN-8.2.2-C).
  *
+ * HU 8.2.3 — `startRead` acepta hasta cuatro años y deja la lectura con sus
+ * tramos; el *worker* los corre uno por uno (RN-8.2-B, RN-8.2-C).
+ *
  * @module services/handlers/ibkrHandlers
  * @see platform-docs/stories/8.1-conectar-cuenta-ibkr/refinamiento.md (T8)
  * @see platform-docs/stories/8.2.1-leer-ultimo-ano-ibkr/refinamiento.md (T7)
  * @see platform-docs/stories/8.2.2-operaciones-no-utilizables-ibkr/refinamiento.md (T4)
+ * @see platform-docs/stories/8.2.3-historico-completo-ibkr/refinamiento.md (T8)
  */
 
 const crypto = require('crypto');
@@ -458,7 +462,11 @@ async function conexionUtilizable(uid, connectionId) {
 
 /**
  * Pone en cola una lectura de operaciones (Escenarios 1, 3, 7 y 8). La corre
- * `ibkrReadWorker`; esta acción responde al instante.
+ * `ibkrReadWorker`, un tramo por invocación; esta acción responde al instante.
+ *
+ * HU 8.2.3: la lectura llega hasta ayer (`to`), fijado aquí para que todos los
+ * tramos lean el mismo periodo, y lleva su progreso: `chunkIndex`,
+ * `chunkCount`, `readUntil`, `count` y `heartbeatAt` (RN-8.2-H).
  *
  * @param {{auth: {uid: string}}} context
  * @param {{connectionId: string, from: string}} payload - `from`: `YYYY-MM-DD`.
@@ -471,10 +479,13 @@ async function startRead(context, payload) {
   await comprobarAcceso(uid);
   await conexionUtilizable(uid, connectionId);
 
-  const motivo = reglas.motivoDeFechaDesdeInvalida(from, reglas.hoyEnZona());
+  const hoy = reglas.hoyEnZona();
+  const motivo = reglas.motivoDeFechaDesdeInvalida(from, hoy);
   if (motivo) {
     throw entradaInvalida(motivo, { causa: 'fechaDesdeInvalida' });
   }
+  const to = reglas.ultimoDiaPublicado(hoy);
+  const chunkCount = reglas.tramosDeLectura(from, to).length;
 
   const ref = lecturasRepo.refLectura(connectionId);
   const readId = crypto.randomUUID();
@@ -488,25 +499,33 @@ async function startRead(context, payload) {
         { causa: 'lecturaEnCurso' },
       );
     }
-    // Se conservan la última lectura buena y las cuentas de la consulta: una
-    // lectura que falle no las borra (RN-8.2.1-D).
+    // Se conservan la última lectura buena, su resumen y las cuentas de la
+    // consulta: una lectura que falle no las borra (RN-8.2.1-D).
+    const ahora = new Date().toISOString();
     tx.set(ref, {
       lastSuccess: null,
       accountsInQuery: [],
+      summary: null,
       ...(actual || {}),
       userId: uid,
       connectionId,
       readId,
       status: 'enCola',
       from,
-      requestedAt: new Date().toISOString(),
+      to,
+      chunkIndex: 0,
+      chunkCount,
+      readUntil: null,
+      count: 0,
+      requestedAt: ahora,
+      heartbeatAt: ahora,
       startedAt: null,
       finishedAt: null,
       error: null,
     });
   });
 
-  console.log(`[ibkrHandlers][startRead] userId: ${uid}, connectionId: ${connectionId}, readId: ${readId}, desde: ${from}`);
+  console.log(`[ibkrHandlers][startRead] userId: ${uid}, connectionId: ${connectionId}, readId: ${readId}, del ${from} al ${to} en ${chunkCount} tramos`);
   return { readId };
 }
 

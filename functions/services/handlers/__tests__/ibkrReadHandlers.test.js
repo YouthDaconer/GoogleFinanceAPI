@@ -144,6 +144,29 @@ describe('startRead — HU 8.2.1 Escenario 1', () => {
     expect(doc(`ibkrReads/${C1}`).accountsInQuery).toEqual(['U1234567', 'U7654321']);
   });
 
+  it('HU 8.2.3: deja la lectura con su periodo hasta ayer y su progreso en cero', async () => {
+    const desde = diasAtras(90);
+
+    await startRead(ctx(), { connectionId: C1, from: desde });
+
+    const reglas = require('../../ibkr/ibkrConnectionRules');
+    const to = reglas.ultimoDiaPublicado(reglas.hoyEnZona());
+    const lectura = doc(`ibkrReads/${C1}`);
+    expect(lectura).toMatchObject({ from: desde, to, chunkIndex: 0, chunkCount: 1, readUntil: null, count: 0 });
+    expect(lectura.heartbeatAt).toBe(lectura.requestedAt);
+  });
+
+  it('HU 8.2.3: desde el mínimo de cuatro años son 5 tramos', async () => {
+    const reglas = require('../../ibkr/ibkrConnectionRules');
+    const hoy = reglas.hoyEnZona();
+    const { min } = reglas.rangoDeLectura(hoy);
+
+    await startRead(ctx(), { connectionId: C1, from: min });
+
+    expect(doc(`ibkrReads/${C1}`).chunkCount).toBe(reglas.tramosDeLectura(min, reglas.ultimoDiaPublicado(hoy)).length);
+    expect(doc(`ibkrReads/${C1}`).chunkCount).toBeGreaterThanOrEqual(4);
+  });
+
   it('la respuesta no lleva el token', async () => {
     const respuesta = await startRead(ctx(), { connectionId: C1, from: diasAtras(90) });
 
@@ -151,13 +174,24 @@ describe('startRead — HU 8.2.1 Escenario 1', () => {
   });
 });
 
-describe('startRead — fecha «desde» (Escenario 3, QA-05)', () => {
-  it.each([[365], [90], [0]])('hoy − %i días se acepta', async (dias) => {
+describe('startRead — fecha «desde» (HU 8.2.3 Escenario 2, RN-8.2-B, QA-02)', () => {
+  const minimo = () => {
+    const reglas = require('../../ibkr/ibkrConnectionRules');
+    return reglas.rangoDeLectura(reglas.hoyEnZona()).min;
+  };
+  /** El 31 de diciembre anterior al mínimo. */
+  const antesDelMinimo = () => `${Number(minimo().slice(0, 4)) - 1}-12-31`;
+
+  it.each([[367], [90], [0]])('hoy − %i días se acepta (más de un año ya no se rechaza)', async (dias) => {
     await expect(startRead(ctx(), { connectionId: C1, from: diasAtras(dias) })).resolves.toHaveProperty('readId');
   });
 
+  it('el 1 de enero de cuatro años antes se acepta', async () => {
+    await expect(startRead(ctx(), { connectionId: C1, from: minimo() })).resolves.toHaveProperty('readId');
+  });
+
   it.each([
-    ['más de un año atrás', () => diasAtras(367)],
+    ['el 31 de diciembre anterior al mínimo', antesDelMinimo],
     ['pasado mañana', () => diasAtras(-2)],
     ['vacía', () => ''],
     ['sin formato', () => '27/11/2026'],
@@ -171,11 +205,12 @@ describe('startRead — fecha «desde» (Escenario 3, QA-05)', () => {
   });
 });
 
-describe('startRead — una lectura a la vez (Escenario 7, QA-09, QA-10)', () => {
-  const pedidaHace = (ms, status = 'leyendo') => {
+describe('startRead — una lectura a la vez (HU 8.2.3 Escenario 4, RN-8.2-C, DT-3, QA-04)', () => {
+  const pedidaHace = (ms, status = 'leyendo', heartbeatHace = null) => {
     store.docs.set(`ibkrReads/${C1}`, {
       userId: UID, connectionId: C1, readId: 'r-colgada', status, from: diasAtras(90),
       requestedAt: new Date(Date.now() - ms).toISOString(),
+      heartbeatAt: heartbeatHace === null ? null : new Date(Date.now() - heartbeatHace).toISOString(),
     });
   };
 
@@ -188,24 +223,32 @@ describe('startRead — una lectura a la vez (Escenario 7, QA-09, QA-10)', () =>
     expect(error.details).toEqual({ causa: 'lecturaEnCurso' });
   });
 
-  it('QA-10 fila 2: una lectura colgada hace 1 minuto todavía bloquea', async () => {
-    pedidaHace(60_000);
+  it('una lectura colgada hace 5 minutos todavía bloquea', async () => {
+    pedidaHace(5 * 60_000);
 
     const error = await rechazo(startRead(ctx(), { connectionId: C1, from: diasAtras(90) }));
 
     expect(error.details).toEqual({ causa: 'lecturaEnCurso' });
   });
 
-  it('QA-10 fila 3: a los 2 minutos se puede volver a leer', async () => {
-    pedidaHace(120_000);
+  it('una lectura pedida hace 20 minutos que avanzó hace 1 minuto (va por el tramo 4) bloquea', async () => {
+    pedidaHace(20 * 60_000, 'enCola', 60_000);
+
+    const error = await rechazo(startRead(ctx(), { connectionId: C1, from: diasAtras(90) }));
+
+    expect(error.details).toEqual({ causa: 'lecturaEnCurso' });
+  });
+
+  it('a los 6 minutos sin avanzar se puede volver a leer', async () => {
+    pedidaHace(20 * 60_000, 'leyendo', 6 * 60_000);
 
     const { readId } = await startRead(ctx(), { connectionId: C1, from: diasAtras(90) });
 
     expect(doc(`ibkrReads/${C1}`)).toMatchObject({ readId, status: 'enCola' });
   });
 
-  it('tras una lectura terminada o fallida se puede leer de nuevo', async () => {
-    pedidaHace(5_000, 'fallida');
+  it.each([['terminada'], ['incompleta'], ['fallida']])('tras una lectura %s se puede leer de nuevo', async (status) => {
+    pedidaHace(5_000, status);
 
     await expect(startRead(ctx(), { connectionId: C1, from: diasAtras(90) })).resolves.toHaveProperty('readId');
   });

@@ -9,18 +9,25 @@
  * La HU 8.2.1 añade las reglas de la lectura: estado de la conexión en el
  * servidor, rango de la fecha «desde», una lectura a la vez y cuentas nuevas.
  *
+ * La HU 8.2.3 la amplía a cuatro años en tramos: rango, tramos, bloqueo por
+ * último avance y cómo termina una lectura cuando falla un tramo.
+ *
  * @module services/ibkr/ibkrConnectionRules
  * @see platform-docs/stories/8.1-conectar-cuenta-ibkr/refinamiento.md (T8)
  * @see platform-docs/stories/8.2.1-leer-ultimo-ano-ibkr/refinamiento.md (T4)
+ * @see platform-docs/stories/8.2.3-historico-completo-ibkr/refinamiento.md (T5)
  */
 
 const { DateTime } = require('luxon');
 const {
   ZONA,
   DIAS_AVISO_VENCIMIENTO,
-  DIAS_MAXIMOS_LECTURA,
+  DIAS_POR_TRAMO,
+  ANOS_DE_HISTORICO,
   DIAS_LECTURA_PROPUESTA,
   BLOQUEO_LECTURA_MS,
+  CAUSAS_ACCION_EN_IBKR,
+  CAUSAS_DE_LECTURA,
 } = require('./ibkrConfig');
 
 const FORMATO_FECHA = /^\d{4}-\d{2}-\d{2}$/;
@@ -208,25 +215,31 @@ function esUtilizable(estado) {
 }
 
 /**
- * Las fechas «desde» que se pueden elegir (RN-8.2.1-A).
+ * Las fechas «desde» que se pueden elegir (RN-8.2-B): del 1 de enero de cuatro
+ * años antes a hoy, con hoy − 90 propuesto.
+ *
+ * El año se toma de *ayer* (DT-7): el 1 de enero en Nueva York, un usuario
+ * cuyo día todavía es el 31 de diciembre ve el rango del año anterior, y el
+ * servidor no debe rechazarle una fecha que su pantalla le ofreció.
  *
  * @param {string} hoy - `YYYY-MM-DD` en la zona del proyecto.
  * @returns {{min: string, max: string, propuesta: string}}
  */
 function rangoDeLectura(hoy) {
   const base = DateTime.fromISO(hoy, { zone: ZONA });
+  const anoMinimo = base.minus({ days: 1 }).year - ANOS_DE_HISTORICO;
   return {
-    min: base.minus({ days: DIAS_MAXIMOS_LECTURA }).toISODate(),
+    min: DateTime.fromObject({ year: anoMinimo, month: 1, day: 1 }, { zone: ZONA }).toISODate(),
     max: hoy,
     propuesta: base.minus({ days: DIAS_LECTURA_PROPUESTA }).toISODate(),
   };
 }
 
 /**
- * ¿Es válida la fecha «desde»? (RN-8.2.1-A)
+ * ¿Es válida la fecha «desde»? (RN-8.2-B)
  *
- * La pantalla ofrece el rango en la fecha del navegador; el servidor cuenta en
- * Nueva York y deja un día de holgura a cada lado, como con el vencimiento.
+ * Por arriba se deja un día de holgura, como con el vencimiento: el servidor
+ * cuenta en Nueva York y la pantalla en la fecha del navegador.
  *
  * @param {unknown} desde
  * @param {string} hoy
@@ -241,8 +254,8 @@ function motivoDeFechaDesdeInvalida(desde, hoy) {
     return 'La fecha «desde» no es válida';
   }
   const { min, max } = rangoDeLectura(hoy);
-  if (fecha < DateTime.fromISO(min, { zone: ZONA }).minus({ days: 1 })) {
-    return `La fecha «desde» no puede ser anterior a ${DIAS_MAXIMOS_LECTURA} días`;
+  if (desde < min) {
+    return `La fecha «desde» no puede ser anterior al ${min}`;
   }
   if (fecha > DateTime.fromISO(max, { zone: ZONA }).plus({ days: 1 })) {
     return 'La fecha «desde» no puede ser posterior a hoy';
@@ -251,17 +264,114 @@ function motivoDeFechaDesdeInvalida(desde, hoy) {
 }
 
 /**
- * ¿Hay una lectura en curso que bloquea otra? Una lectura sin terminar deja
- * de bloquear a los 2 minutos (RN-8.2.1-B): algo la interrumpió.
+ * El último día que una lectura puede traer: ayer, porque IBKR publica las
+ * operaciones al cierre (T+1, RN-8.2-B).
  *
- * @param {{status?: string, requestedAt?: string}|null} lectura
+ * @param {string} hoy - `YYYY-MM-DD` en la zona del proyecto.
+ * @returns {string}
+ */
+function ultimoDiaPublicado(hoy) {
+  return DateTime.fromISO(hoy, { zone: ZONA }).minus({ days: 1 }).toISODate();
+}
+
+/**
+ * Los tramos de una lectura (RN-8.2-C, DT-1): de hasta 365 días contando los
+ * dos extremos, consecutivos, sin huecos ni solapes, del más antiguo al más
+ * reciente.
+ *
+ * Si «desde» es posterior a «hasta» (se eligió hoy y IBKR solo publica hasta
+ * ayer), se lee el último día publicado y no se guarda nada anterior a
+ * «desde» (DT-7).
+ *
+ * @param {string} desde - `YYYY-MM-DD`
+ * @param {string} hasta - `YYYY-MM-DD`, último día publicado.
+ * @returns {Array<{desde: string, hasta: string}>}
+ */
+function tramosDeLectura(desde, hasta) {
+  if (desde > hasta) return [{ desde: hasta, hasta }];
+  const fin = DateTime.fromISO(hasta, { zone: ZONA });
+  const tramos = [];
+  let inicio = DateTime.fromISO(desde, { zone: ZONA });
+  while (inicio <= fin) {
+    const ultimo = DateTime.min(inicio.plus({ days: DIAS_POR_TRAMO - 1 }), fin);
+    tramos.push({ desde: inicio.toISODate(), hasta: ultimo.toISODate() });
+    inicio = ultimo.plus({ days: 1 });
+  }
+  return tramos;
+}
+
+/**
+ * ¿Hay una lectura en curso que bloquea otra? (RN-8.2-C, DT-3)
+ *
+ * Cada tramo renueva `heartbeatAt`; una lectura que deja de avanzar durante
+ * 6 minutos se da por interrumpida y deja leer de nuevo. Las lecturas de la
+ * HU 8.2.1 no tienen `heartbeatAt`: cuentan desde `requestedAt`.
+ *
+ * @param {{status?: string, requestedAt?: string, heartbeatAt?: string|null}|null} lectura
  * @param {number} ahora - ms
  * @returns {boolean}
  */
 function lecturaEnCurso(lectura, ahora) {
   if (!lectura || !LECTURA_EN_CURSO.includes(lectura.status)) return false;
-  const pedida = Date.parse(lectura.requestedAt);
-  return Number.isFinite(pedida) && ahora - pedida < BLOQUEO_LECTURA_MS;
+  const ultimoAvance = Date.parse(lectura.heartbeatAt || lectura.requestedAt);
+  return Number.isFinite(ultimoAvance) && ahora - ultimoAvance < BLOQUEO_LECTURA_MS;
+}
+
+/**
+ * Causas que, en el primer tramo, dejan la lectura «rechazada»: IBKR no dio
+ * acceso o la consulta no cumple RN-8.2-D. No se leyó nada y volver a leer no
+ * lo arregla: hay que hacer algo en IBKR o en la conexión (RN-8.2-H).
+ */
+const CAUSAS_DE_RECHAZO = new Set([
+  ...CAUSAS_ACCION_EN_IBKR,
+  CAUSAS_DE_LECTURA.formatoNoXml,
+  CAUSAS_DE_LECTURA.consultaIncompleta,
+  CAUSAS_DE_LECTURA.agrupadaPorOrden,
+  CAUSAS_DE_LECTURA.periodoInsuficiente,
+  CAUSAS_DE_LECTURA.formatoDeFecha,
+  CAUSAS_DE_LECTURA.conexionNoUtilizable,
+]);
+
+/**
+ * Cómo termina una lectura cuando falla un tramo (RN-8.2-H, RN-8.2.3-A, DT-6).
+ *
+ * - `fallida` («rechazada»): en el primer tramo, por una causa de rechazo.
+ * - `incompleta`: en cualquier otro caso. Se conservan los tramos anteriores,
+ *   y si falló el primero por algo pasajero (IBKR ocupado, sin respuesta), se
+ *   puede volver a leer más tarde.
+ *
+ * @param {string} causa
+ * @param {number} chunkIndex - Tramo que falló, desde 0.
+ * @returns {'fallida'|'incompleta'}
+ */
+function desenlaceDelFallo(causa, chunkIndex) {
+  return chunkIndex === 0 && CAUSAS_DE_RECHAZO.has(causa) ? 'fallida' : 'incompleta';
+}
+
+/** «Statement is not available»: IBKR no tiene extracto de ese periodo. */
+const CODIGO_SIN_EXTRACTO = 1003;
+
+/**
+ * Si un tramo sin extracto se salta en vez de cerrar la lectura (T20).
+ *
+ * IBKR responde 1003 a un tramo que cae entero antes de la apertura de la
+ * cuenta. Un tramo que solo empieza antes devuelve lo que hay (probado con la
+ * cuenta del PO el 2026-12-14: 2022 y 2023 → 1003; 2024 → la primera
+ * operación del 2024-06-28). Así que, mientras no se haya leído ningún tramo,
+ * el 1003 significa «la cuenta aún no existía»: se pasa al siguiente.
+ *
+ * Después de un tramo leído, o en el último tramo, el 1003 cierra la lectura
+ * como siempre: la cuenta ya existía y el hueco sería un fallo de IBKR.
+ *
+ * @param {number|null} codigoIbkr
+ * @param {{chunkIndex: number, readUntil?: string|null}} lectura
+ * @param {number} totalDeTramos
+ * @returns {boolean}
+ */
+function saltarTramoSinExtracto(codigoIbkr, lectura, totalDeTramos) {
+  return codigoIbkr === CODIGO_SIN_EXTRACTO
+    && !lectura.readUntil
+    && lectura.chunkIndex < totalDeTramos - 1;
 }
 
 /**
@@ -288,6 +398,10 @@ module.exports = {
   esUtilizable,
   rangoDeLectura,
   motivoDeFechaDesdeInvalida,
+  ultimoDiaPublicado,
+  tramosDeLectura,
   lecturaEnCurso,
+  desenlaceDelFallo,
+  saltarTramoSinExtracto,
   cuentasNuevas,
 };

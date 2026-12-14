@@ -41,7 +41,7 @@ function montarIbkr({ envio = respuesta(exito()), informes = [respuesta(INFORME)
   });
   const esperar = jest.fn(async (ms) => { reloj += ms; });
   const ahora = () => reloj;
-  const ejecutar = () => obtenerInforme({ token: TOKEN, queryId: CONSULTA, reservar, fetchImpl, esperar, ahora });
+  const ejecutar = (periodo) => obtenerInforme({ token: TOKEN, queryId: CONSULTA, reservar, periodo, fetchImpl, esperar, ahora });
   return { ejecutar, peticiones, fetchImpl };
 }
 
@@ -227,5 +227,30 @@ describe('leerRespuestaDeEstado', () => {
 
   it('un texto que no es una respuesta de estado devuelve null', () => {
     expect(leerRespuestaDeEstado('<html></html>')).toBeNull();
+  });
+});
+
+describe('obtenerInforme — periodo por petición (HU 8.2.3, DT-1)', () => {
+  it('con periodo, SendRequest lleva fd y td en yyyymmdd; GetStatement no', async () => {
+    const { ejecutar, peticiones } = montarIbkr();
+
+    await ejecutar({ desde: '2022-01-01', hasta: '2022-12-31' });
+
+    const [envio, informe] = peticiones.map((p) => new URL(p.url).searchParams);
+    expect(envio.get('fd')).toBe('20220101');
+    expect(envio.get('td')).toBe('20221231');
+    expect(envio.get('q')).toBe(CONSULTA);
+    expect(informe.has('fd')).toBe(false);
+    expect(informe.has('td')).toBe(false);
+  });
+
+  it('sin periodo, SendRequest es la de la HU 8.1 (el periodo de la consulta)', async () => {
+    const { ejecutar, peticiones } = montarIbkr();
+
+    await ejecutar();
+
+    const envio = new URL(peticiones[0].url).searchParams;
+    expect(envio.has('fd')).toBe(false);
+    expect(envio.has('td')).toBe(false);
   });
 });

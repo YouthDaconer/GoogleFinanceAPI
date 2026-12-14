@@ -1,11 +1,16 @@
 /**
- * HU 8.2.1 — Una lectura de operaciones de IBKR, de principio a fin.
+ * HU 8.2.1 / HU 8.2.3 — Una lectura de operaciones de IBKR, de principio a fin.
  *
  * Firestore en memoria (el de `services/__tests__/support`); IBKR y Cloud KMS
- * simulados. Datos de `qa.md`: U-PRO con P1 y P2, conexión C1 (U1234567 → P1,
- * U7654321 → P2) e informe R-1 (T1 a T7).
+ * simulados. Datos de `qa.md` de la 8.2.1: U-PRO con P1 y P2, conexión C1
+ * (U1234567 → P1, U7654321 → P2) e informe R-1 (T1 a T7). De la 8.2.3: el
+ * histórico H-1 (412 operaciones del 2022-01-01 al 2026-11-26).
+ *
+ * `leer()` hace lo que `startRead` y el *worker*: deja la lectura en cola y
+ * corre sus tramos uno tras otro mientras el siguiente quede en cola (DT-2).
  *
  * @see platform-docs/stories/8.2.1-leer-ultimo-ano-ibkr/qa.md
+ * @see platform-docs/stories/8.2.3-historico-completo-ibkr/qa.md
  */
 
 jest.mock('../../firebaseAdmin', () => ({
@@ -21,10 +26,18 @@ jest.mock('../ibkrFlexClient', () => {
 const mockDescifrarToken = jest.fn();
 jest.mock('../ibkrTokenVault', () => ({ descifrarToken: (...args) => mockDescifrarToken(...args) }));
 
+// La regla del plan vigente es la de `validateFeatureAccess`; aquí manda la
+// copia de la suscripción del usuario de prueba (HU 8.2.3, DT-8).
+jest.mock('../../helpers/subscriptionValidator', () => ({
+  effectiveFeaturesOf: async (subscription) => (subscription && subscription.features) || {},
+}));
+
 const { store } = require('../../__tests__/support/firestoreEnMemoria');
 const { IbkrFlexError } = require('../ibkrFlexClient');
-const { ejecutarLectura } = require('../ibkrReadService');
+const { ejecutarTramo } = require('../ibkrReadService');
 const { esLanzamiento, FUNCTION_CONFIG } = require('../ibkrReadWorker');
+const { tramosDeLectura, ultimoDiaPublicado } = require('../ibkrConnectionRules');
+const lecturasRepo = require('../ibkrReadsRepository');
 
 const T_A = '100000000000000000006666';
 const UID = 'u-pro';
@@ -90,20 +103,46 @@ function sembrar({ accounts, expiresOn = '2030-01-01', extra = {} } = {}) {
     },
   });
   store.docs.set(`ibkrSecrets/${C1}`, { userId: UID, tokenCiphertext: 'cifrado', kmsKey: 'llave' });
+  store.docs.set(`userData/${UID}`, { subscription: { planId: 'pro', features: { hasBrokerSync: true } } });
 }
 
+const HOY = '2026-11-27';
+const sinEsperar = async () => {};
+
 let contador = 0;
-/** Deja una lectura en cola, como `startRead`, y la corre. */
-async function leer(desde = '2026-08-29') {
+/**
+ * Deja una lectura en cola, como `startRead`, y corre sus tramos como el
+ * *worker*: uno por cada vez que el anterior deja el siguiente en cola.
+ *
+ * @param {string} [desde]
+ * @param {{antesDelTramo?: (chunkIndex: number) => Promise<void>|void, esperar?: Function}} [opciones]
+ *   `antesDelTramo`: lo que pasa entre dos tramos (desconectar, renovar…).
+ */
+async function leer(desde = '2026-08-29', { antesDelTramo, esperar = sinEsperar } = {}) {
   contador += 1;
   const readId = `r${contador}`;
+  const to = ultimoDiaPublicado(HOY);
   const anterior = doc(`ibkrReads/${C1}`) || {};
   store.docs.set(`ibkrReads/${C1}`, {
-    lastSuccess: null, accountsInQuery: [], ...anterior,
-    userId: UID, connectionId: C1, readId, status: 'enCola', from: desde, requestedAt: AHORA.toISOString(), error: null,
+    lastSuccess: null, accountsInQuery: [], summary: null, ...anterior,
+    userId: UID, connectionId: C1, readId, status: 'enCola', from: desde, to,
+    chunkIndex: 0, chunkCount: tramosDeLectura(desde, to).length, readUntil: null, count: 0,
+    requestedAt: AHORA.toISOString(), heartbeatAt: AHORA.toISOString(), startedAt: null, finishedAt: null, error: null,
   });
-  const resultado = await ejecutarLectura({ userId: UID, connectionId: C1, readId, from: desde }, { ahora: () => AHORA });
-  return { resultado, lectura: doc(`ibkrReads/${C1}`) };
+
+  const resultados = [];
+  for (;;) {
+    let actual = doc(`ibkrReads/${C1}`);
+    if (!actual || actual.readId !== readId || actual.status !== 'enCola') break;
+    if (antesDelTramo) await antesDelTramo(actual.chunkIndex);
+    actual = doc(`ibkrReads/${C1}`);
+    if (!actual || actual.readId !== readId || actual.status !== 'enCola') break;
+    resultados.push(await ejecutarTramo(
+      { userId: UID, connectionId: C1, readId, from: desde, to, chunkIndex: actual.chunkIndex, readUntil: actual.readUntil },
+      { ahora: () => AHORA, esperar },
+    ));
+  }
+  return { resultado: resultados[resultados.length - 1], resultados, lectura: doc(`ibkrReads/${C1}`) };
 }
 
 beforeEach(() => {
@@ -238,7 +277,7 @@ describe('releer no duplica — HU 8.2.1 RN-8.2-G (QA-04)', () => {
   });
 });
 
-describe('IBKR falla — HU 8.2.1 Escenario 4 y RN-8.2.1-C (QA-06)', () => {
+describe('IBKR falla en el único tramo — HU 8.2.1 QA-06, ahora «incompleta» (HU 8.2.3, DT-6)', () => {
   beforeEach(async () => {
     mockObtenerInforme.mockResolvedValue(informe(R1));
     await leer();
@@ -257,9 +296,9 @@ describe('IBKR falla — HU 8.2.1 Escenario 4 y RN-8.2.1-C (QA-06)', () => {
 
     const { resultado, lectura } = await leer();
 
-    expect(resultado).toEqual({ desenlace: 'fallida', causa });
+    expect(resultado).toEqual({ desenlace: 'incompleta', causa });
     expect(JSON.stringify(operacionesLeidas())).toBe(antes);
-    expect(lectura).toMatchObject({ status: 'fallida', error: { causa, codigoIbkr: codigo } });
+    expect(lectura).toMatchObject({ status: 'incompleta', readUntil: null, error: { causa, codigoIbkr: codigo } });
     expect(lectura.lastSuccess).toMatchObject({ from: '2026-08-29', count: 7 });
     // Sin reintentos automáticos: una sola consulta por lectura.
     expect(mockObtenerInforme).toHaveBeenCalledTimes(1);
@@ -283,6 +322,7 @@ describe('token rechazado — HU 8.2.1 Escenario 5 (QA-07)', () => {
 
     const { lectura } = await leer();
 
+    expect(lectura.status).toBe('fallida');
     expect(lectura.error).toEqual({ causa, codigoIbkr: codigo });
     expect(operacionesLeidas()).toHaveLength(0);
     expect(doc(`ibkrConnections/${UID}`).connections[C1].tokenRejectedAt).toBe(AHORA.toISOString());
@@ -380,7 +420,10 @@ describe('una lectura a la vez — HU 8.2.1 RN-8.2.1-B (QA-09, QA-10)', () => {
   it('si la lectura ya no es la vigente, se descarta sin pedir nada a IBKR', async () => {
     store.docs.set(`ibkrReads/${C1}`, { userId: UID, readId: 'otra', status: 'enCola', from: '2026-08-29' });
 
-    const resultado = await ejecutarLectura({ userId: UID, connectionId: C1, readId: 'vieja', from: '2026-08-29' }, { ahora: () => AHORA });
+    const resultado = await ejecutarTramo(
+      { userId: UID, connectionId: C1, readId: 'vieja', from: '2026-08-29', to: '2026-11-26', chunkIndex: 0 },
+      { ahora: () => AHORA, esperar: sinEsperar },
+    );
 
     expect(resultado).toEqual({ desenlace: 'descartada' });
     expect(mockObtenerInforme).not.toHaveBeenCalled();
@@ -501,9 +544,11 @@ describe('cada operación se guarda con su estado — HU 8.2.2 (QA-01, RN-8.2.2-
   });
 });
 
-describe('ibkrReadWorker — HU 8.2.1 DT-1', () => {
-  it('escucha ibkrReads/{connectionId}, sin reintentos y con el token de servicio para el relevo', () => {
-    expect(FUNCTION_CONFIG).toMatchObject({ document: 'ibkrReads/{connectionId}', retry: false, minInstances: 0 });
+describe('ibkrReadWorker — HU 8.2.1 DT-1 y HU 8.2.3 DT-2', () => {
+  it('escucha ibkrReads/{connectionId}, sin reintentos, 300 s por tramo y con el token de servicio para el relevo', () => {
+    expect(FUNCTION_CONFIG).toMatchObject({
+      document: 'ibkrReads/{connectionId}', retry: false, minInstances: 0, timeoutSeconds: 300,
+    });
     expect(FUNCTION_CONFIG.secrets).toHaveLength(1);
   });
 
@@ -513,7 +558,422 @@ describe('ibkrReadWorker — HU 8.2.1 DT-1', () => {
     ['el propio paso a leyendo', { status: 'enCola', readId: 'r1' }, { status: 'leyendo', readId: 'r1' }, false],
     ['el cierre de la lectura', { status: 'leyendo', readId: 'r1' }, { status: 'terminada', readId: 'r1' }, false],
     ['el borrado al desconectar', { status: 'terminada', readId: 'r1' }, null, false],
+    ['HU 8.2.3: el siguiente tramo en cola', { status: 'leyendo', readId: 'r1', chunkIndex: 1 }, { status: 'enCola', readId: 'r1', chunkIndex: 2 }, true],
+    ['HU 8.2.3: un evento repetido del mismo tramo', { status: 'enCola', readId: 'r1', chunkIndex: 2 }, { status: 'enCola', readId: 'r1', chunkIndex: 2 }, false],
   ])('%s → %s', (_caso, antes, despues, esperado) => {
     expect(esLanzamiento(antes, despues)).toBe(esperado);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// HU 8.2.3 — Histórico completo en tramos
+// @see platform-docs/stories/8.2.3-historico-completo-ibkr/qa.md
+// ---------------------------------------------------------------------------
+
+const DESDE_H1 = '2022-01-01';
+const TRAMOS_H1 = tramosDeLectura(DESDE_H1, '2026-11-26');
+const T_B = '200000000000000000007777';
+
+/** `YYYY-MM-DD` + n días. */
+const masDias = (fecha, n) => new Date(Date.parse(`${fecha}T00:00:00Z`) + n * 86_400_000).toISOString().slice(0, 10);
+const compacta = (fecha) => fecha.replace(/-/g, '');
+
+/**
+ * Histórico H-1 de qa.md: 412 operaciones del 2022-01-01 al 2026-11-26, con una
+ * el último día de cada tramo y otra el primero del siguiente, y el
+ * 2024-02-29 y el 2024-12-31.
+ */
+const H1 = (() => {
+  const fechas = [
+    ...TRAMOS_H1.slice(0, -1).flatMap((t) => [t.hasta, masDias(t.hasta, 1)]),
+    '2024-02-29', '2024-12-31',
+  ];
+  const resto = 412 - fechas.length;
+  for (let i = 0; i < resto; i += 1) fechas.push(masDias(DESDE_H1, Math.floor((i * 1790) / (resto - 1))));
+  return fechas.map((fecha, i) => ({
+    tradeID: String(5000000000 + i),
+    accountId: i % 2 === 0 ? 'U1234567' : 'U7654321',
+    symbol: 'VOO', listingExchange: 'ARCA', assetCategory: 'STK', buySell: 'BUY', quantity: '1', tradePrice: '400.5',
+    ibCommission: '-1', ibCommissionCurrency: 'USD', tradeDate: compacta(fecha), tradeTime: '100000',
+  }));
+})();
+
+const enTramo = (tramo) => H1.filter((f) => f.tradeDate >= compacta(tramo.desde) && f.tradeDate <= compacta(tramo.hasta));
+const hastaElTramo = (n) => TRAMOS_H1.slice(0, n).reduce((suma, t) => suma + enTramo(t).length, 0);
+
+/** IBKR responde H-1 con el periodo pedido; `fallar(n)` da el error del tramo n (desde 1). */
+function ibkrConH1({ fallar = () => null } = {}) {
+  let tramo = 0;
+  mockObtenerInforme.mockImplementation(async ({ periodo }) => {
+    tramo += 1;
+    const error = fallar(tramo);
+    if (error) throw error;
+    return informe(enTramo(periodo), {
+      desde: compacta(periodo.desde), hasta: compacta(periodo.hasta), cuentas: ['U1234567', 'U7654321'],
+    });
+  });
+}
+
+const periodosPedidos = () => mockObtenerInforme.mock.calls.map(([args]) => args.periodo);
+
+describe('leo varios años — HU 8.2.3 Escenario 1, RN-8.2-C (QA-01)', () => {
+  it('desde 2022-01-01: 5 informes con los periodos de los tramos, del más antiguo al más reciente', async () => {
+    ibkrConH1();
+
+    await leer(DESDE_H1);
+
+    expect(periodosPedidos()).toEqual(TRAMOS_H1);
+    expect(TRAMOS_H1).toHaveLength(5);
+  });
+
+  it('queda completa con 412 operaciones, su resumen y sin duplicados en las fronteras', async () => {
+    ibkrConH1();
+
+    const { resultado, lectura } = await leer(DESDE_H1);
+
+    expect(resultado).toEqual({ desenlace: 'terminada', cantidad: 412 });
+    expect(operacionesLeidas()).toHaveLength(412);
+    expect(lectura).toMatchObject({
+      status: 'terminada', readUntil: '2026-11-26', count: 412, error: null,
+      lastSuccess: { at: AHORA.toISOString(), from: DESDE_H1, to: '2026-11-26', count: 412 },
+      summary: { total: 412, lista: 412, requiereRevision: 0, noCompatible: 0 },
+    });
+    const fronteras = TRAMOS_H1.slice(0, -1).flatMap((t) => [t.hasta, masDias(t.hasta, 1)]);
+    fronteras.forEach((fecha) => {
+      expect(operacionesLeidas().filter((o) => o.tradeDate === fecha).length).toBeGreaterThanOrEqual(1);
+    });
+    expect(new Set(operacionesLeidas().map((o) => o.tradeId)).size).toBe(412);
+  });
+
+  it('no toca transacciones, activos ni saldos y no deja la instantánea al terminar', async () => {
+    ibkrConH1();
+
+    await leer(DESDE_H1);
+
+    const rutas = [...store.docs.keys()];
+    expect(rutas.filter((r) => /^(transactions|assets|portfolioAccounts\/P\d\/)/.test(r))).toEqual([]);
+    expect(doc(`portfolioAccounts/P1`)).toEqual({ userId: UID, name: 'Broker USD', isActive: true });
+    expect(doc(`ibkrReads/${C1}/private/snapshot`)).toBeUndefined();
+  });
+
+  it('releer el histórico completo no duplica', async () => {
+    ibkrConH1();
+    await leer(DESDE_H1);
+
+    const { lectura } = await leer(DESDE_H1);
+
+    expect(operacionesLeidas()).toHaveLength(412);
+    expect(lectura.count).toBe(412);
+  });
+});
+
+describe('la lectura sigue sin mí — HU 8.2.3 Escenario 3 (QA-03)', () => {
+  it('entre tramos la lectura queda en cola con el periodo leído hasta ahora (tramo 2 de 5 terminado)', async () => {
+    ibkrConH1();
+    let progreso = null;
+
+    await leer(DESDE_H1, {
+      antesDelTramo: (chunkIndex) => {
+        if (chunkIndex === 2) progreso = { ...doc(`ibkrReads/${C1}`) };
+      },
+    });
+
+    expect(progreso).toMatchObject({
+      status: 'enCola', chunkIndex: 2, chunkCount: 5, readUntil: '2023-12-31', count: hastaElTramo(2),
+    });
+    expect(Date.parse(progreso.heartbeatAt)).toBe(AHORA.getTime());
+  });
+});
+
+describe('falla un tramo — HU 8.2.3 Escenario 5, RN-8.2.3-A (QA-05)', () => {
+  it.each([
+    ['1001', new IbkrFlexError('ibkrNoDisponible', 1001), 'ibkrNoDisponible'],
+    ['página HTML en lugar del informe', new IbkrFlexError('ibkrNoDisponible', null, 'informeIrreconocible'), 'ibkrNoDisponible'],
+    ['1019 durante más de 60 s', new IbkrFlexError('informeEnGeneracion', 1019), 'informeEnGeneracion'],
+    ['sin respuesta', new IbkrFlexError('ibkrNoDisponible', null, 'red:TimeoutError'), 'ibkrNoDisponible'],
+  ])('%s en el tramo 3: incompleta hasta el 2023-12-31, conserva los tramos 1 y 2 y no pide el 4 ni el 5', async (_caso, error, causa) => {
+    ibkrConH1({ fallar: (n) => (n === 3 ? error : null) });
+
+    const { resultado, lectura } = await leer(DESDE_H1);
+
+    expect(resultado).toMatchObject({ desenlace: 'incompleta', causa });
+    expect(lectura).toMatchObject({ status: 'incompleta', readUntil: '2023-12-31', count: hastaElTramo(2), lastSuccess: null });
+    expect(lectura.error.causa).toBe(causa);
+    expect(operacionesLeidas()).toHaveLength(hastaElTramo(2));
+    expect(mockObtenerInforme).toHaveBeenCalledTimes(3);
+    expect(doc(`ibkrReads/${C1}/private/snapshot`)).toBeUndefined();
+  });
+
+  it('volver a leer con IBKR ya normal completa las 412, sin duplicados', async () => {
+    ibkrConH1({ fallar: (n) => (n === 3 ? new IbkrFlexError('ibkrNoDisponible', 1001) : null) });
+    await leer(DESDE_H1);
+    mockObtenerInforme.mockReset();
+    ibkrConH1();
+
+    const { lectura } = await leer(DESDE_H1);
+
+    expect(lectura).toMatchObject({ status: 'terminada', count: 412, error: null });
+    expect(operacionesLeidas()).toHaveLength(412);
+  });
+});
+
+describe('años anteriores a la cuenta — HU 8.2.3 T20 (IBKR da 1003 a un tramo sin extracto)', () => {
+  /** La cuenta abrió en 2024: IBKR da 1003 a los tramos 1 y 2 (2022 y 2023). */
+  const sinExtractoAntesDe2024 = (n) => (n <= 2 ? new IbkrFlexError('ibkrNoDisponible', 1003) : null);
+
+  it('salta 2022 y 2023 sin marcar nada como leído y sigue con el tramo 3', async () => {
+    ibkrConH1({ fallar: sinExtractoAntesDe2024 });
+    let progreso = null;
+
+    await leer(DESDE_H1, {
+      antesDelTramo: (chunkIndex) => {
+        if (chunkIndex === 2) progreso = { ...doc(`ibkrReads/${C1}`) };
+      },
+    });
+
+    expect(progreso).toMatchObject({ status: 'enCola', chunkIndex: 2, readUntil: null, count: 0, error: null });
+  });
+
+  it('termina completa con lo de 2024 en adelante y pidió los 5 tramos', async () => {
+    ibkrConH1({ fallar: sinExtractoAntesDe2024 });
+    const desde2024 = H1.filter((f) => f.tradeDate >= '20240101').length;
+
+    const { resultados, lectura } = await leer(DESDE_H1);
+
+    expect(resultados.map((r) => r.desenlace)).toEqual(['siguiente', 'siguiente', 'siguiente', 'siguiente', 'terminada']);
+    expect(lectura).toMatchObject({ status: 'terminada', readUntil: '2026-11-26', count: desde2024, error: null });
+    expect(operacionesLeidas()).toHaveLength(desde2024);
+    expect(mockObtenerInforme).toHaveBeenCalledTimes(5);
+    expect(doc(`ibkrReads/${C1}/private/snapshot`)).toBeUndefined();
+  });
+
+  it('1003 después de un tramo leído: incompleta como cualquier fallo (la cuenta ya existía)', async () => {
+    ibkrConH1({ fallar: (n) => (n === 3 ? new IbkrFlexError('ibkrNoDisponible', 1003) : null) });
+
+    const { resultado, lectura } = await leer(DESDE_H1);
+
+    expect(resultado).toMatchObject({ desenlace: 'incompleta', causa: 'ibkrNoDisponible' });
+    expect(lectura).toMatchObject({ readUntil: '2023-12-31', error: { causa: 'ibkrNoDisponible', codigoIbkr: 1003 } });
+    expect(mockObtenerInforme).toHaveBeenCalledTimes(3);
+  });
+
+  it('1003 en todos los tramos: el último cierra la lectura como incompleta sin nada leído', async () => {
+    ibkrConH1({ fallar: () => new IbkrFlexError('ibkrNoDisponible', 1003) });
+
+    const { resultado, lectura } = await leer(DESDE_H1);
+
+    expect(resultado).toMatchObject({ desenlace: 'incompleta', causa: 'ibkrNoDisponible' });
+    expect(lectura).toMatchObject({ status: 'incompleta', readUntil: null, count: 0, error: { codigoIbkr: 1003 } });
+    expect(mockObtenerInforme).toHaveBeenCalledTimes(5);
+    expect(doc(`ibkrReads/${C1}/private/snapshot`)).toBeUndefined();
+  });
+
+  it('otro fallo pasajero en el primer tramo no se salta: incompleta', async () => {
+    ibkrConH1({ fallar: (n) => (n === 1 ? new IbkrFlexError('ibkrNoDisponible', 1001) : null) });
+
+    const { lectura } = await leer(DESDE_H1);
+
+    expect(lectura).toMatchObject({ status: 'incompleta', readUntil: null, error: { codigoIbkr: 1001 } });
+    expect(mockObtenerInforme).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('token rechazado a mitad — HU 8.2.3 Escenario 6, RN-8.2-H (QA-06)', () => {
+  it('1015 en el tramo 1: rechazada, nada guardado y la conexión requiere renovar', async () => {
+    ibkrConH1({ fallar: (n) => (n === 1 ? new IbkrFlexError('tokenInvalido', 1015) : null) });
+
+    const { lectura } = await leer(DESDE_H1);
+
+    expect(lectura).toMatchObject({ status: 'fallida', readUntil: null, error: { causa: 'tokenInvalido', codigoIbkr: 1015 } });
+    expect(operacionesLeidas()).toHaveLength(0);
+    expect(doc(`ibkrConnections/${UID}`).connections[C1].tokenRejectedAt).toBe(AHORA.toISOString());
+    expect(mockObtenerInforme).toHaveBeenCalledTimes(1);
+  });
+
+  it('1015 en el tramo 3: incompleta hasta el fin del tramo 2, conserva 1 y 2 y la conexión requiere renovar', async () => {
+    ibkrConH1({ fallar: (n) => (n === 3 ? new IbkrFlexError('tokenInvalido', 1015) : null) });
+
+    const { lectura } = await leer(DESDE_H1);
+
+    expect(lectura).toMatchObject({ status: 'incompleta', readUntil: '2023-12-31', error: { causa: 'tokenInvalido' } });
+    expect(operacionesLeidas()).toHaveLength(hastaElTramo(2));
+    expect(doc(`ibkrConnections/${UID}`).connections[C1].tokenRejectedAt).toBe(AHORA.toISOString());
+    expect(mockObtenerInforme).toHaveBeenCalledTimes(3);
+  });
+});
+
+describe('límites de IBKR — HU 8.2.3 Escenario 7, RN-8.2-C (QA-07)', () => {
+  it.each([
+    ['demasiadasPeticiones', 1018],
+    ['demasiadosIntentos', 1025],
+  ])('%s (%s) en el tramo 2: incompleta hasta el fin del tramo 1, sin reintentos', async (causa, codigo) => {
+    ibkrConH1({ fallar: (n) => (n === 2 ? new IbkrFlexError(causa, codigo) : null) });
+
+    const { lectura } = await leer(DESDE_H1);
+
+    expect(lectura).toMatchObject({ status: 'incompleta', readUntil: '2022-12-31', error: { causa, codigoIbkr: codigo } });
+    expect(mockObtenerInforme).toHaveBeenCalledTimes(2);
+  });
+
+  it('fila 1: con 3 peticiones por tramo, IBKR nunca recibe 2 en un segundo ni 11 en un minuto con T-A', async () => {
+    let reloj = AHORA.getTime();
+    jest.spyOn(Date, 'now').mockImplementation(() => reloj);
+    const esperar = jest.fn(async (ms) => { reloj += ms; });
+    const sellos = [];
+    mockObtenerInforme.mockImplementation(async ({ periodo, reservar }) => {
+      // SendRequest y dos GetStatement, cada uno con su reserva de cupo.
+      for (let i = 0; i < 3; i += 1) {
+        if (!(await reservar())) throw new IbkrFlexError('demasiadasPeticiones');
+        sellos.push(reloj);
+      }
+      return informe(enTramo(periodo), { desde: compacta(periodo.desde), hasta: compacta(periodo.hasta), cuentas: ['U1234567', 'U7654321'] });
+    });
+
+    const { lectura } = await leer(DESDE_H1, { esperar });
+
+    expect(lectura.status).toBe('terminada');
+    expect(sellos).toHaveLength(15);
+    sellos.forEach((sello, i) => {
+      if (i > 0) expect(sello - sellos[i - 1]).toBeGreaterThanOrEqual(1000);
+      expect(sellos.filter((otro) => otro <= sello && sello - otro < 60_000).length).toBeLessThanOrEqual(10);
+    });
+    expect(esperar).toHaveBeenCalled();
+  });
+});
+
+describe('consulta agrupada por orden — HU 8.2.3 RN-8.2-H, RN-8.2-D (QA-08)', () => {
+  it('en el tramo 1: rechazada, nada guardado, no pide más tramos y la conexión sigue activa', async () => {
+    mockObtenerInforme.mockResolvedValue({
+      formato: 'xml',
+      contenido: '<FlexQueryResponse><FlexStatements><FlexStatement accountId="U1234567" fromDate="20220101" toDate="20221231"><Trades><Order accountId="U1234567" symbol="VOO" quantity="5" levelOfDetail="ORDER" /></Trades></FlexStatement></FlexStatements></FlexQueryResponse>',
+    });
+
+    const { lectura } = await leer(DESDE_H1);
+
+    expect(lectura).toMatchObject({ status: 'fallida', error: { causa: 'agrupadaPorOrden' } });
+    expect(operacionesLeidas()).toHaveLength(0);
+    expect(mockObtenerInforme).toHaveBeenCalledTimes(1);
+    expect(doc(`ibkrConnections/${UID}`).connections[C1].tokenRejectedAt).toBeUndefined();
+  });
+});
+
+describe('desconectar durante una lectura — HU 8.2.3 Escenario 8, RN-8.2.3-B (QA-09)', () => {
+  /** Lo que hace `disconnect`: borra la conexión, el secreto y lo leído. */
+  async function desconectar() {
+    store.docs.set(`ibkrConnections/${UID}`, { userId: UID, connections: {} });
+    store.docs.delete(`ibkrSecrets/${C1}`);
+    await lecturasRepo.borrarLecturas(C1);
+  }
+
+  const nadaDeC1 = () => [...store.docs.keys()].filter((ruta) => ruta.startsWith(`ibkrReads/${C1}`));
+
+  it('al terminar el tramo 2: IBKR no recibe más peticiones y no queda ninguna operación leída', async () => {
+    ibkrConH1();
+
+    await leer(DESDE_H1, { antesDelTramo: async (chunkIndex) => { if (chunkIndex === 2) await desconectar(); } });
+
+    expect(mockObtenerInforme).toHaveBeenCalledTimes(2);
+    expect(nadaDeC1()).toEqual([]);
+  });
+
+  it('mientras IBKR responde el tramo 3: no guarda nada y no queda nada', async () => {
+    ibkrConH1({ fallar: () => null });
+    const original = mockObtenerInforme.getMockImplementation();
+    mockObtenerInforme.mockImplementation(async (args) => {
+      const respuesta = await original(args);
+      if (args.periodo.desde === TRAMOS_H1[2].desde) await desconectar();
+      return respuesta;
+    });
+
+    const { resultado } = await leer(DESDE_H1);
+
+    expect(resultado).toEqual({ desenlace: 'descartada' });
+    expect(nadaDeC1()).toEqual([]);
+  });
+
+  it('mientras se guarda el tramo 3: borra lo recién guardado', async () => {
+    ibkrConH1();
+    const guardarReal = lecturasRepo.guardarOperaciones;
+    jest.spyOn(lecturasRepo, 'guardarOperaciones').mockImplementation(async (connectionId, operaciones, ahora) => {
+      const guardadas = await guardarReal(connectionId, operaciones, ahora);
+      if (operaciones.some((o) => o.tradeDate >= TRAMOS_H1[2].desde)) {
+        store.docs.delete(`ibkrReads/${C1}`);
+        store.docs.set(`ibkrConnections/${UID}`, { userId: UID, connections: {} });
+      }
+      return guardadas;
+    });
+
+    const { resultado } = await leer(DESDE_H1);
+
+    expect(resultado).toEqual({ desenlace: 'descartada' });
+    expect(nadaDeC1()).toEqual([]);
+  });
+});
+
+describe('cambios en la conexión durante una lectura — HU 8.2.3 Escenario 9, RN-8.2.3-C (QA-11)', () => {
+  it('renovar con T-B al terminar el tramo 2: sigue con T-A y queda completa con 412', async () => {
+    mockDescifrarToken.mockImplementation(async (cifrado) => (cifrado === 'cifrado-B' ? T_B : T_A));
+    ibkrConH1();
+
+    const { lectura } = await leer(DESDE_H1, {
+      antesDelTramo: (chunkIndex) => {
+        if (chunkIndex === 2) store.docs.set(`ibkrSecrets/${C1}`, { userId: UID, tokenCiphertext: 'cifrado-B', kmsKey: 'llave' });
+      },
+    });
+
+    expect(lectura).toMatchObject({ status: 'terminada', count: 412 });
+    expect(mockObtenerInforme.mock.calls.map(([args]) => args.token)).toEqual([T_A, T_A, T_A, T_A, T_A]);
+    expect(doc(`ibkrSecrets/${C1}`).tokenCiphertext).toBe('cifrado-B');
+  });
+
+  it('U7654321 a «no sincronizar» al terminar el tramo 2: los tramos 3 a 5 la siguen incluyendo', async () => {
+    ibkrConH1();
+
+    const { lectura } = await leer(DESDE_H1, {
+      antesDelTramo: (chunkIndex) => {
+        if (chunkIndex !== 2) return;
+        const conexiones = doc(`ibkrConnections/${UID}`);
+        conexiones.connections[C1].accounts = [
+          { accountId: 'U1234567', portfolioAccountId: 'P1' },
+          { accountId: 'U7654321', portfolioAccountId: null },
+        ];
+      },
+    });
+
+    expect(lectura).toMatchObject({ status: 'terminada', count: 412 });
+    const ultimoTramo = operacionesLeidas().filter((o) => o.tradeDate >= TRAMOS_H1[4].desde);
+    expect(ultimoTramo.some((o) => o.accountId === 'U7654321')).toBe(true);
+  });
+
+  it('el plan pasa a Free al terminar el tramo 2: incompleta con sinPlan, conserva lo leído y no pide más', async () => {
+    ibkrConH1();
+
+    const { lectura } = await leer(DESDE_H1, {
+      antesDelTramo: (chunkIndex) => {
+        if (chunkIndex === 2) store.docs.set(`userData/${UID}`, { subscription: { planId: 'free', features: { hasBrokerSync: false } } });
+      },
+    });
+
+    expect(lectura).toMatchObject({ status: 'incompleta', readUntil: '2023-12-31', error: { causa: 'sinPlan' } });
+    expect(operacionesLeidas()).toHaveLength(hastaElTramo(2));
+    expect(mockObtenerInforme).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('el token sigue siendo un secreto en varios tramos — HU 8.2.3 DT-5, RN-8.2-L', () => {
+  it('entre tramos, la instantánea solo tiene el token cifrado; al terminar no queda', async () => {
+    ibkrConH1();
+    let instantanea = null;
+
+    await leer(DESDE_H1, {
+      antesDelTramo: (chunkIndex) => {
+        if (chunkIndex === 1) instantanea = { ...doc(`ibkrReads/${C1}/private/snapshot`) };
+      },
+    });
+
+    expect(instantanea).toMatchObject({ tokenCiphertext: 'cifrado', queryId: '900001', assignedAccounts: ['U1234567', 'U7654321'] });
+    expect(JSON.stringify(instantanea)).not.toContain(T_A);
+    expect(JSON.stringify([...store.docs.values()])).not.toContain(T_A);
+    expect(doc(`ibkrReads/${C1}/private/snapshot`)).toBeUndefined();
   });
 });

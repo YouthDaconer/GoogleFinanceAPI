@@ -16,7 +16,9 @@ const firestoreFalso = {
 };
 jest.mock('../../firebaseAdmin', () => ({ firestore: () => firestoreFalso }));
 
-const { decidir, reservarPeticion, hashDeToken } = require('../ibkrRequestBudget');
+const {
+  decidir, reservarPeticion, reservarConEspera, hashDeToken,
+} = require('../ibkrRequestBudget');
 
 const T0 = Date.parse('2026-11-27T15:00:00Z');
 
@@ -74,5 +76,57 @@ describe('reservarPeticion — QA-10: 6 validaciones seguidas con el mismo token
     expect(ids).toEqual([hashDeToken(token)]);
     expect(ids[0]).not.toContain(token);
     expect(ids[0]).toHaveLength(64);
+  });
+});
+
+describe('decidir — cuánto falta para el cupo (HU 8.2.3, DT-4)', () => {
+  it('a 400 ms de la última petición faltan 600 ms', () => {
+    expect(decidir([T0], T0 + 400)).toEqual({ permitido: false, sellos: [T0], espera: 600 });
+  });
+
+  it('con el minuto lleno, falta lo que tarda en salir el sello más viejo', () => {
+    const diez = Array.from({ length: 10 }, (_, i) => T0 + i * 2000);
+    expect(decidir(diez, T0 + 21000).espera).toBe(39000);
+  });
+});
+
+describe('reservarConEspera — una lectura de varios tramos (HU 8.2.3, QA-07)', () => {
+  beforeEach(() => documentos.clear());
+
+  function relojFalso() {
+    let reloj = T0;
+    return {
+      ahora: () => reloj,
+      esperar: jest.fn(async (ms) => { reloj += ms; }),
+    };
+  }
+
+  it('25 peticiones seguidas: nunca 2 en un segundo ni 11 en un minuto', async () => {
+    const hash = hashDeToken('100000000000000000006666');
+    const { ahora, esperar } = relojFalso();
+    const concedidas = [];
+
+    for (let i = 0; i < 25; i += 1) {
+      expect(await reservarConEspera(hash, { ahora, esperar })).toBe(true);
+      concedidas.push(ahora());
+    }
+
+    concedidas.forEach((sello, i) => {
+      if (i > 0) expect(sello - concedidas[i - 1]).toBeGreaterThanOrEqual(1000);
+      const enElMinuto = concedidas.filter((otro) => otro <= sello && sello - otro < 60000);
+      expect(enElMinuto.length).toBeLessThanOrEqual(10);
+    });
+    // La undécima espera a que salga la primera del minuto.
+    expect(concedidas[10] - concedidas[0]).toBe(60000);
+  });
+
+  it('sin cupo dentro de la espera máxima devuelve false sin dormir de más', async () => {
+    const hash = hashDeToken('100000000000000000006666');
+    const { ahora, esperar } = relojFalso();
+    for (let i = 0; i < 10; i += 1) await reservarConEspera(hash, { ahora, esperar });
+
+    const antes = esperar.mock.calls.length;
+    expect(await reservarConEspera(hash, { ahora, esperar, esperaMaxima: 30000 })).toBe(false);
+    expect(esperar.mock.calls.length).toBe(antes);
   });
 });

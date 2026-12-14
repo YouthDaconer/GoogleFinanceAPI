@@ -18,9 +18,13 @@
  *   llevan la URL ni el *token* (RN-8.1-F).
  * - Por dónde sale cada petición lo decide el transporte (DT-7): en
  *   producción, el relevo de la API de AWS (`ibkrFlexTransport`).
+ * - HU 8.2.3: con un `periodo`, `SendRequest` lleva `fd`/`td` (`yyyymmdd`,
+ *   hasta 365 días, documentado por IBKR). Sin él, IBKR usa el periodo
+ *   configurado en la consulta, como en la validación de la HU 8.1.
  *
  * @module services/ibkr/ibkrFlexClient
  * @see platform-docs/stories/8.1-conectar-cuenta-ibkr/refinamiento.md (T2)
+ * @see platform-docs/stories/8.2.3-historico-completo-ibkr/refinamiento.md (T3, DT-1)
  */
 
 const cheerio = require('cheerio');
@@ -65,19 +69,40 @@ function leerRespuestaDeEstado(texto) {
 }
 
 /**
+ * `YYYY-MM-DD` → `yyyymmdd`, el formato de fechas de la API Flex.
+ *
+ * @param {string} fecha
+ * @returns {string}
+ */
+function fechaFlex(fecha) {
+  return String(fecha).replace(/-/g, '');
+}
+
+/**
+ * Los parámetros del periodo de `SendRequest`, o ninguno.
+ *
+ * @param {{desde: string, hasta: string}|null|undefined} periodo
+ * @returns {{fd?: string, td?: string}}
+ */
+function parametrosDelPeriodo(periodo) {
+  return periodo ? { fd: fechaFlex(periodo.desde), td: fechaFlex(periodo.hasta) } : {};
+}
+
+/**
  * Una petición a IBKR, con presupuesto, por el transporte elegido.
  *
  * @param {string} accion - `SendRequest` o `GetStatement`.
  * @param {string} token
  * @param {string} q - Número de consulta o código de referencia.
  * @param {{transporte: Function, reservar: () => Promise<boolean>}} deps
+ * @param {{fd?: string, td?: string}} [extra] - Periodo, solo en `SendRequest`.
  * @returns {Promise<string>} El cuerpo de la respuesta.
  */
-async function pedir(accion, token, q, { transporte, reservar }) {
+async function pedir(accion, token, q, { transporte, reservar }, extra = {}) {
   if (!(await reservar())) {
     throw new IbkrFlexError('demasiadasPeticiones');
   }
-  const resultado = await transporte(accion, { t: token, q, v: config.FLEX_VERSION });
+  const resultado = await transporte(accion, { t: token, q, ...extra, v: config.FLEX_VERSION });
   if (resultado.detalle) {
     throw new IbkrFlexError('ibkrNoDisponible', null, resultado.detalle);
   }
@@ -91,6 +116,8 @@ async function pedir(accion, token, q, { transporte, reservar }) {
  * @param {string} params.token
  * @param {string} params.queryId
  * @param {() => Promise<boolean>} params.reservar - Presupuesto por *token*.
+ * @param {{desde: string, hasta: string}|null} [params.periodo] - HU 8.2.3:
+ *   periodo del informe (`YYYY-MM-DD`, hasta 365 días).
  * @param {Function} [params.transporte] - Ver `ibkrFlexTransport`.
  * @param {Function} [params.fetchImpl] - Atajo de pruebas: transporte directo
  *   con este `fetch`.
@@ -103,6 +130,7 @@ async function obtenerInforme({
   token,
   queryId,
   reservar,
+  periodo = null,
   transporte,
   fetchImpl,
   esperar = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
@@ -114,7 +142,7 @@ async function obtenerInforme({
   };
   const inicio = ahora();
 
-  const envio = leerRespuestaDeEstado(await pedir('SendRequest', token, queryId, deps));
+  const envio = leerRespuestaDeEstado(await pedir('SendRequest', token, queryId, deps, parametrosDelPeriodo(periodo)));
   if (!envio) {
     throw new IbkrFlexError('ibkrNoDisponible', null, 'envioIrreconocible');
   }

@@ -172,7 +172,10 @@ const {
   esUtilizable,
   rangoDeLectura,
   motivoDeFechaDesdeInvalida,
+  tramosDeLectura,
   lecturaEnCurso,
+  desenlaceDelFallo,
+  saltarTramoSinExtracto,
   cuentasNuevas,
 } = require('../ibkrConnectionRules');
 
@@ -202,24 +205,28 @@ describe('estadoDeConexion en el servidor — HU 8.2.1 RN-8.2-J (QA-11)', () => 
   });
 });
 
-describe('fecha «desde» — HU 8.2.1 RN-8.2.1-A (QA-05)', () => {
-  it('hoy 2026-11-27: propone 2026-08-29 y deja elegir del 2025-11-27 a hoy', () => {
-    expect(rangoDeLectura('2026-11-27')).toEqual({ min: '2025-11-27', max: '2026-11-27', propuesta: '2026-08-29' });
+describe('fecha «desde» — HU 8.2.3 RN-8.2-B (QA-02)', () => {
+  it('hoy 2026-11-27: propone 2026-08-29 y deja elegir del 2022-01-01 a hoy', () => {
+    expect(rangoDeLectura('2026-11-27')).toEqual({ min: '2022-01-01', max: '2026-11-27', propuesta: '2026-08-29' });
   });
 
   it.each([
-    ['2026-08-29', null],
-    ['2025-11-27', null],
+    ['2022-01-01', null],
+    ['2025-11-26', null],
     ['2026-11-27', null],
   ])('%s es válida', (desde, esperado) => {
     expect(motivoDeFechaDesdeInvalida(desde, '2026-11-27')).toBe(esperado);
   });
 
-  it('con un día de holgura por la zona del navegador, más allá se rechaza', () => {
-    expect(motivoDeFechaDesdeInvalida('2025-11-26', '2026-11-27')).toBeNull();
-    expect(motivoDeFechaDesdeInvalida('2025-11-25', '2026-11-27')).toMatch(/365 días/);
+  it('QA-02: el 2021-12-31 se rechaza; por arriba hay un día de holgura por la zona del navegador', () => {
+    expect(motivoDeFechaDesdeInvalida('2021-12-31', '2026-11-27')).toMatch(/anterior al 2022-01-01/);
     expect(motivoDeFechaDesdeInvalida('2026-11-28', '2026-11-27')).toBeNull();
     expect(motivoDeFechaDesdeInvalida('2026-11-29', '2026-11-27')).toMatch(/posterior a hoy/);
+  });
+
+  it('DT-7: el 1 de enero en Nueva York todavía vale el rango del año anterior', () => {
+    expect(rangoDeLectura('2027-01-01').min).toBe('2022-01-01');
+    expect(rangoDeLectura('2027-01-02').min).toBe('2023-01-01');
   });
 
   it.each([[''], [null], ['27/11/2026'], ['2026-02-30']])('rechaza %s', (desde) => {
@@ -227,24 +234,95 @@ describe('fecha «desde» — HU 8.2.1 RN-8.2.1-A (QA-05)', () => {
   });
 });
 
-describe('una lectura a la vez — HU 8.2.1 RN-8.2.1-B (QA-09, QA-10)', () => {
+describe('tramos de la lectura — HU 8.2.3 RN-8.2-C, DT-1 (QA-01, QA-02)', () => {
+  it('QA-01: del 2022-01-01 al 2026-11-26 son 5 tramos de hasta 365 días, sin huecos ni solapes', () => {
+    expect(tramosDeLectura('2022-01-01', '2026-11-26')).toEqual([
+      { desde: '2022-01-01', hasta: '2022-12-31' },
+      { desde: '2023-01-01', hasta: '2023-12-31' },
+      { desde: '2024-01-01', hasta: '2024-12-30' },
+      { desde: '2024-12-31', hasta: '2025-12-30' },
+      { desde: '2025-12-31', hasta: '2026-11-26' },
+    ]);
+  });
+
+  it('el 2024-02-29 queda dentro de un tramo y el 2024-12-31 abre el siguiente', () => {
+    const tramos = tramosDeLectura('2022-01-01', '2026-11-26');
+    expect(tramos.filter((t) => t.desde <= '2024-02-29' && '2024-02-29' <= t.hasta)).toHaveLength(1);
+    expect(tramos[3].desde).toBe('2024-12-31');
+  });
+
+  it('QA-02: del 2025-11-26 al 2026-11-26 (366 días) son 2 tramos', () => {
+    expect(tramosDeLectura('2025-11-26', '2026-11-26')).toEqual([
+      { desde: '2025-11-26', hasta: '2026-11-25' },
+      { desde: '2026-11-26', hasta: '2026-11-26' },
+    ]);
+  });
+
+  it('el último año (HU 8.2.1) es un solo tramo', () => {
+    expect(tramosDeLectura('2026-08-29', '2026-11-26')).toEqual([{ desde: '2026-08-29', hasta: '2026-11-26' }]);
+  });
+
+  it('DT-7: «desde» hoy, con IBKR publicado hasta ayer, lee el día de ayer', () => {
+    expect(tramosDeLectura('2026-11-27', '2026-11-26')).toEqual([{ desde: '2026-11-26', hasta: '2026-11-26' }]);
+  });
+});
+
+describe('una lectura a la vez — HU 8.2.3 RN-8.2-C, DT-3 (QA-04)', () => {
   const pedida = Date.parse('2026-11-27T15:00:00.000Z');
-  const lectura = (status) => ({ status, requestedAt: '2026-11-27T15:00:00.000Z' });
+  const lectura = (status, heartbeatAt = null) => ({ status, requestedAt: '2026-11-27T15:00:00.000Z', heartbeatAt });
 
   it('en cola o leyendo bloquea', () => {
     expect(lecturaEnCurso(lectura('enCola'), pedida + 10_000)).toBe(true);
     expect(lecturaEnCurso(lectura('leyendo'), pedida + 60_000)).toBe(true);
   });
 
-  it('QA-10 fila 2: a 1 minuto sigue en curso; fila 3: a 2 minutos ya no bloquea', () => {
-    expect(lecturaEnCurso(lectura('leyendo'), pedida + 60_000)).toBe(true);
-    expect(lecturaEnCurso(lectura('leyendo'), pedida + 120_000)).toBe(false);
+  it('bloquea hasta 6 minutos después del último avance', () => {
+    const avance = '2026-11-27T15:10:00.000Z';
+    expect(lecturaEnCurso(lectura('leyendo', avance), Date.parse(avance) + 5 * 60_000)).toBe(true);
+    expect(lecturaEnCurso(lectura('leyendo', avance), Date.parse(avance) + 6 * 60_000)).toBe(false);
   });
 
-  it('terminada, fallida o sin lectura no bloquea', () => {
+  it('una lectura de la HU 8.2.1, sin último avance, cuenta desde que se pidió', () => {
+    expect(lecturaEnCurso(lectura('leyendo'), pedida + 5 * 60_000)).toBe(true);
+    expect(lecturaEnCurso(lectura('leyendo'), pedida + 6 * 60_000)).toBe(false);
+  });
+
+  it('terminada, incompleta, fallida o sin lectura no bloquea', () => {
     expect(lecturaEnCurso(lectura('terminada'), pedida)).toBe(false);
+    expect(lecturaEnCurso(lectura('incompleta'), pedida)).toBe(false);
     expect(lecturaEnCurso(lectura('fallida'), pedida)).toBe(false);
     expect(lecturaEnCurso(null, pedida)).toBe(false);
+  });
+});
+
+describe('desenlace de un tramo fallido — HU 8.2.3 RN-8.2-H, DT-6 (QA-05, QA-06, QA-08)', () => {
+  it.each([
+    ['tokenInvalido', 0, 'fallida'],
+    ['tokenVencido', 0, 'fallida'],
+    ['agrupadaPorOrden', 0, 'fallida'],
+    ['consultaIncompleta', 0, 'fallida'],
+    ['tokenInvalido', 2, 'incompleta'],
+    ['agrupadaPorOrden', 2, 'incompleta'],
+    ['ibkrNoDisponible', 0, 'incompleta'],
+    ['ibkrNoDisponible', 2, 'incompleta'],
+    ['demasiadasPeticiones', 1, 'incompleta'],
+    ['demasiadosIntentos', 1, 'incompleta'],
+    ['sinPlan', 2, 'incompleta'],
+  ])('%s en el tramo %i → %s', (causa, tramo, esperado) => {
+    expect(desenlaceDelFallo(causa, tramo)).toBe(esperado);
+  });
+});
+
+describe('tramo sin extracto — HU 8.2.3 T20 (1003 antes de la apertura de la cuenta)', () => {
+  it.each([
+    ['1003, nada leído, tramo 0 de 5', 1003, { chunkIndex: 0, readUntil: null }, true],
+    ['1003, nada leído, tramo 3 de 5', 1003, { chunkIndex: 3, readUntil: null }, true],
+    ['1003 en el último tramo', 1003, { chunkIndex: 4, readUntil: null }, false],
+    ['1003 después de un tramo leído', 1003, { chunkIndex: 2, readUntil: '2023-12-31' }, false],
+    ['1001, nada leído', 1001, { chunkIndex: 0, readUntil: null }, false],
+    ['sin código, nada leído', null, { chunkIndex: 0, readUntil: null }, false],
+  ])('%s → %s', (_caso, codigo, lectura, esperado) => {
+    expect(saltarTramoSinExtracto(codigo, lectura, 5)).toBe(esperado);
   });
 });
 

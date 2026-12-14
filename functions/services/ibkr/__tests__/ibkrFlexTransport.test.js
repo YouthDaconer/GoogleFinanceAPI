@@ -55,6 +55,16 @@ describe('transporteRelevo — petición', () => {
     expect(cuerpo).toEqual({ accion: 'SendRequest', token: TOKEN, q: '900001' });
   });
 
+  it('HU 8.2.3: el periodo fd/td de SendRequest viaja en el cuerpo, y sin periodo no se envía', async () => {
+    const { transporte, peticiones } = relevoCon(() => json({ estado: 200, cuerpo: EXITO }));
+
+    await transporte('SendRequest', { t: TOKEN, q: '900001', v: '3', fd: '20220101', td: '20221231' });
+    await transporte('GetStatement', { t: TOKEN, q: '5551234', v: '3' });
+
+    expect(peticiones[0].cuerpo).toEqual({ accion: 'SendRequest', token: TOKEN, q: '900001', fd: '20220101', td: '20221231' });
+    expect(peticiones[1].cuerpo).toEqual({ accion: 'GetStatement', token: TOKEN, q: '5551234' });
+  });
+
   it('la dirección del relevo es la API sin el /v1 de las rutas de mercado', () => {
     expect(urlDelRelevo()).toMatch(/^https:\/\/[^/]+\/v2\/ibkr\/flex$/);
   });
@@ -159,6 +169,14 @@ describe('transportePorDefecto', () => {
     } finally {
       global.fetch = fetchOriginal;
     }
+  });
+
+  it('HU 8.2.3: transporteDirecto también envía el periodo fd/td a IBKR', async () => {
+    const fetchImpl = jest.fn(async () => ({ ok: true, status: 200, text: async () => EXITO }));
+    await transporteDirecto(fetchImpl)('SendRequest', { t: TOKEN, q: '1', v: '3', fd: '20220101', td: '20221231' });
+    const parametros = new URL(fetchImpl.mock.calls[0][0]).searchParams;
+    expect(parametros.get('fd')).toBe('20220101');
+    expect(parametros.get('td')).toBe('20221231');
   });
 
   it('transporteDirecto conserva el detalle http de IBKR', async () => {

@@ -14,12 +14,17 @@
  *
  * Mismo patrón que `dataRetentionPolicies/config` (`retentionService.leerConfig`).
  *
+ * HU 8.2.3 (DT-8): `tienePlan` deja comprobar el plan desde el *worker*, que
+ * no pasa por la callable. Es la misma regla de `validateFeatureAccess`.
+ *
  * @module services/ibkr/ibkrAccess
  * @see platform-docs/stories/8.1-conectar-cuenta-ibkr/refinamiento.md (T5)
+ * @see platform-docs/stories/8.2.3-historico-completo-ibkr/refinamiento.md (T6, DT-8)
  */
 
 const { HttpsError } = require('firebase-functions/v2/https');
 const admin = require('../firebaseAdmin');
+const { effectiveFeaturesOf } = require('../helpers/subscriptionValidator');
 
 const COLECCION = 'featureRollouts';
 const DOCUMENTO = 'brokerSync';
@@ -49,4 +54,16 @@ async function comprobarAutorizacion(uid) {
   }
 }
 
-module.exports = { COLECCION, DOCUMENTO, estaAutorizado, comprobarAutorizacion };
+/**
+ * ¿El plan vigente del usuario incluye la integración? (RN-8.1-J)
+ *
+ * @param {string} uid
+ * @returns {Promise<boolean>}
+ */
+async function tienePlan(uid) {
+  const snapshot = await admin.firestore().collection('userData').doc(uid).get();
+  const funciones = await effectiveFeaturesOf(snapshot.exists ? snapshot.data().subscription : undefined);
+  return Boolean(funciones && funciones.hasBrokerSync);
+}
+
+module.exports = { COLECCION, DOCUMENTO, estaAutorizado, comprobarAutorizacion, tienePlan };

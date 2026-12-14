@@ -11,13 +11,16 @@
  * - `directo`: la petición sale de esta función (desarrollo local).
  *
  * Contrato de un transporte:
- *   `(accion, {t, q, v}) => Promise<{estado: number, texto: string} | {detalle: string}>`
+ *   `(accion, {t, q, v, fd?, td?}) => Promise<{estado: number, texto: string} | {detalle: string}>`
+ * Los dos transportes aceptan los mismos parámetros (HU 8.2.3: el periodo
+ * `fd`/`td` de `SendRequest`), así que son intercambiables.
  * `detalle` es un diagnóstico seguro para los registros (`red:ECONNRESET`,
  * `relevo:http:401`…): nunca la URL ni el mensaje del error, que pueden traer
  * el *token* (RN-8.1-F). El cliente decide la causa.
  *
  * @module services/ibkr/ibkrFlexTransport
  * @see platform-docs/stories/8.1-conectar-cuenta-ibkr/refinamiento.md (DT-7)
+ * @see platform-docs/stories/8.2.3-historico-completo-ibkr/refinamiento.md (T3)
  */
 
 const config = require('./ibkrConfig');
@@ -81,13 +84,14 @@ function urlDelRelevo() {
  * @param {() => object} [deps.cabeceras] - Incluye el token de servicio.
  */
 function transporteRelevo({ fetchImpl = fetch, url = urlDelRelevo(), cabeceras = getServiceHeaders } = {}) {
-  return async (accion, { t, q }) => {
+  // HU 8.2.3: el periodo (`fd`/`td`) viaja tal cual; el relevo lo valida.
+  return async (accion, { t, q, fd, td }) => {
     let respuesta;
     try {
       respuesta = await fetchImpl(url, {
         method: 'POST',
         headers: cabeceras(),
-        body: JSON.stringify({ accion, token: t, q }),
+        body: JSON.stringify({ accion, token: t, q, ...(fd ? { fd, td } : {}) }),
         signal: AbortSignal.timeout(config.TIEMPO_POR_PETICION_MS + config.MARGEN_DEL_RELEVO_MS),
       });
     } catch (error) {

@@ -16,8 +16,15 @@
  * el `readId` haya cambiado. Las escrituras de la propia lectura (`leyendo`,
  * `terminada`) vuelven a disparar la función y la guarda las descarta.
  *
+ * HU 8.2.3 (DT-2): cada invocación corre **un tramo**. Al terminarlo, el
+ * servicio deja el siguiente en cola (`chunkIndex + 1`) y esa escritura vuelve
+ * a disparar esta función. Así una lectura de cinco tramos no depende de una
+ * sola invocación con tope de tiempo (lección de las HU 6.3 y 6.16), y no hace
+ * falta otra cola ni otra función.
+ *
  * @module services/ibkr/ibkrReadWorker
  * @see platform-docs/stories/8.2.1-leer-ultimo-ano-ibkr/refinamiento.md (T6)
+ * @see platform-docs/stories/8.2.3-historico-completo-ibkr/refinamiento.md (T7)
  */
 
 const { onDocumentWritten } = require('firebase-functions/v2/firestore');
@@ -29,17 +36,17 @@ const lecturaService = require('./ibkrReadService');
 const cfServiceToken = defineSecret('CF_SERVICE_TOKEN');
 
 /**
- * 180 s: la consulta a IBKR puede tardar unos 2 minutos en el peor caso (el
- * envío, 60 s de espera del informe y la última descarga, cada petición con
- * su propio plazo). Si pasa de los 2 minutos del bloqueo y el usuario inicia
- * otra lectura, esta se descarta sola antes de guardar (`sigueVigente`).
+ * 300 s por tramo (DT-3): hasta 70 s esperando cupo del presupuesto por
+ * *token*, unos 2 minutos de consulta a IBKR en el peor caso (el envío, 60 s
+ * de espera del informe y la última descarga) y el guardado. El bloqueo de la
+ * lectura dura 6 minutos desde el último avance: más que este tope.
  * `retry: false`: reintentar sería otra consulta a IBKR que el usuario no pidió
- * (RN-8.2.1-C, sin reintentos automáticos).
+ * (RN-8.2.3-A, sin reintentos automáticos).
  */
 const FUNCTION_CONFIG = {
   document: `${LECTURAS}/{connectionId}`,
   memory: '256MiB',
-  timeoutSeconds: 180,
+  timeoutSeconds: 300,
   maxInstances: 5,
   minInstances: 0,
   retry: false,
@@ -47,7 +54,7 @@ const FUNCTION_CONFIG = {
 };
 
 /**
- * ¿Esta escritura pone en cola una lectura nueva?
+ * ¿Esta escritura pone en cola una lectura nueva o su siguiente tramo?
  *
  * @param {object|null} antes
  * @param {object|null} despues
@@ -55,7 +62,8 @@ const FUNCTION_CONFIG = {
  */
 function esLanzamiento(antes, despues) {
   if (!despues || despues.status !== 'enCola' || !despues.readId) return false;
-  return !antes || antes.readId !== despues.readId;
+  if (!antes || antes.readId !== despues.readId) return true;
+  return (antes.chunkIndex || 0) !== (despues.chunkIndex || 0);
 }
 
 const ibkrReadWorker = onDocumentWritten(FUNCTION_CONFIG, async (event) => {
@@ -69,9 +77,12 @@ const ibkrReadWorker = onDocumentWritten(FUNCTION_CONFIG, async (event) => {
     connectionId: event.params.connectionId,
     readId: despues.readId,
     from: despues.from,
+    to: despues.to,
+    chunkIndex: despues.chunkIndex || 0,
+    readUntil: despues.readUntil || null,
   };
-  const resultado = await lecturaService.ejecutarLectura(lectura);
-  console.log(`[ibkrReadWorker] Lectura ${lectura.readId}: ${resultado.desenlace}`);
+  const resultado = await lecturaService.ejecutarTramo(lectura);
+  console.log(`[ibkrReadWorker] Lectura ${lectura.readId}, tramo ${lectura.chunkIndex}: ${resultado.desenlace}`);
 });
 
 module.exports = { ibkrReadWorker, esLanzamiento, FUNCTION_CONFIG };
