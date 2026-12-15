@@ -56,6 +56,8 @@ const RATE_LIMITS = {
   ibkrListInbox: { limit: 60, windowMs: 60000 },
   ibkrDiscardTrade: { limit: 30, windowMs: 60000 },
   ibkrUndoDecision: { limit: 30, windowMs: 60000 },
+  // HU 8.3.2: indicar la comisión también es un clic de una persona (DT-7).
+  ibkrIndicateCommission: { limit: 30, windowMs: 60000 },
 
   // ═══════════════════════════════════════════════════════════════
   // 🟡 Operaciones de Lectura

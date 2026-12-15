@@ -5,7 +5,11 @@
  * Datos de `qa.md` (lectura base de C1): T6 (VUAA, comisión en GBP) y T9
  * (AAPL, anula 4419382900 y comisión en EUR).
  *
+ * HU 8.3.2 — Indicar la comisión en la divisa de la operación: indicar,
+ * Cambiar, deshacer y relectura con la comisión indicada.
+ *
  * @see platform-docs/stories/8.3.1-ver-descartar-pendientes/qa.md
+ * @see platform-docs/stories/8.3.2-indicar-comision-divisa/qa.md
  */
 
 const {
@@ -14,6 +18,7 @@ const {
   huellaDeOperacion,
   fusionarRelectura,
   descartar,
+  indicarComision,
   deshacer,
   cambioDePendientes,
   ajustarPendientes,
@@ -258,6 +263,7 @@ describe('filaDeLaBandeja — Escenario 1, RN-8.3-B (QA-01)', () => {
       status: 'requiereRevision',
       reasons: [{ code: 'anula', tradeId: '4419382900' }, { code: 'comisionEnOtraDivisa', currency: 'EUR' }],
       reviewNote: null,
+      indicatedCommission: null,
       decision: null,
     });
   });
@@ -269,5 +275,241 @@ describe('filaDeLaBandeja — Escenario 1, RN-8.3-B (QA-01)', () => {
     expect(fila.decision).toEqual({
       id: 'd-1', action: 'descartar', state: 'vigente', decidedAt: AHORA, replacedAt: null,
     });
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// HU 8.3.2 — Indicar la comisión en la divisa de la operación
+// ─────────────────────────────────────────────────────────────────────────────
+
+/** Una operación guardada por el worker, como la ve la acción. */
+const guardar = (operacion) => fusionarRelectura(null, operacion, '2026-11-27T16:00:00.000Z');
+
+/** Aplica el cambio de una regla al documento, como `aplicarDecision`. */
+const aplicar = (operacion, resultado) => ({ ...operacion, ...resultado.documento });
+
+/** T6 con 2.15 USD indicada por U-PRO. */
+const t6Indicada = () => {
+  const guardada = guardar(T6());
+  return aplicar(guardada, indicarComision(guardada, { amount: 2.15, uid: 'u-pro', ahora: AHORA, id: 'd-2' }));
+};
+
+/** T9 con 0.98 USD indicada: sigue pendiente por «anula». */
+const t9Indicada = () => {
+  const guardada = guardar(T9());
+  return aplicar(guardada, indicarComision(guardada, { amount: 0.98, uid: 'u-pro', ahora: AHORA, id: 'd-3' }));
+};
+
+describe('indicarComision — Escenario 1, RN-8.3-D, DT-1, DT-2 (QA-01)', () => {
+  it('T6 con 2.15 USD queda lista, sin motivos y con una decisión que guarda lo anterior', () => {
+    const guardada = guardar(T6());
+
+    const { cambio, documento } = indicarComision(guardada, { amount: 2.15, uid: 'u-pro', ahora: AHORA, id: 'd-2' });
+
+    expect(cambio).toBe(true);
+    expect(documento).toMatchObject({
+      status: 'lista',
+      reasons: [],
+      reviewNote: null,
+      indicatedCommission: { amount: 2.15, currency: 'USD', indicatedAt: AHORA, indicatedBy: 'u-pro' },
+    });
+    expect(documento.decision).toEqual({
+      id: 'd-2',
+      action: 'indicarComision',
+      state: 'vigente',
+      decidedAt: AHORA,
+      decidedBy: 'u-pro',
+      previous: {
+        status: 'requiereRevision',
+        reviewNote: null,
+        reasons: [{ code: 'comisionEnOtraDivisa', currency: 'GBP' }],
+        indicatedCommission: null,
+      },
+    });
+  });
+
+  it('DT-1: la comisión de IBKR (1.70 GBP) y la huella no cambian', () => {
+    const indicada = t6Indicada();
+
+    expect(indicada.commission).toBe(1.7);
+    expect(indicada.commissionCurrency).toBe('GBP');
+    expect(indicada.dataHash).toBe(huellaDeOperacion(T6()));
+  });
+
+  it('acepta 0 y guarda el monto sin redondear: 0.0049 queda 0.0049 (DT-5, §4.13)', () => {
+    const guardada = guardar(T6());
+
+    expect(indicarComision(guardada, { amount: 0, uid: 'u-pro', ahora: AHORA, id: 'd' }).documento
+      .indicatedCommission.amount).toBe(0);
+    expect(indicarComision(guardada, { amount: 0.0049, uid: 'u-pro', ahora: AHORA, id: 'd' }).documento
+      .indicatedCommission.amount).toBe(0.0049);
+  });
+
+  it('no cambia nada si ya no está pendiente: lista, descartada o con la comisión ya indicada y resuelta', () => {
+    expect(indicarComision(t6Indicada(), { amount: 3, uid: 'u-pro', ahora: AHORA, id: 'x' })).toEqual({ cambio: false });
+    expect(indicarComision(t6Descartada(), { amount: 3, uid: 'u-pro', ahora: AHORA, id: 'x' })).toEqual({ cambio: false });
+    expect(indicarComision(guardar(leida({ commissionCurrency: 'USD' })), { amount: 3, uid: 'u-pro', ahora: AHORA, id: 'x' }))
+      .toEqual({ cambio: false });
+  });
+
+  it('no cambia nada en una pendiente sin el motivo de comisión: T4 solo anula', () => {
+    const t4 = guardar(leida({ tradeId: '4419382712', symbol: 'MSFT', commissionCurrency: 'USD', originalTradeId: '4419382711' }));
+
+    expect(t4.status).toBe('requiereRevision');
+    expect(indicarComision(t4, { amount: 3, uid: 'u-pro', ahora: AHORA, id: 'x' })).toEqual({ cambio: false });
+  });
+
+  it('una decisión «reemplazada por IBKR» deja su sitio a la nueva y pasa a la traza', () => {
+    const reemplazada = { ...guardar(T6()), decision: { id: 'd-0', action: 'descartar', state: 'reemplazadaPorIbkr' } };
+
+    const { documento } = indicarComision(reemplazada, { amount: 2.15, uid: 'u-pro', ahora: AHORA, id: 'd-2' });
+
+    expect(documento.decision.id).toBe('d-2');
+    expect(documento.decisionLog).toEqual([{ id: 'd-0', action: 'descartar', state: 'reemplazadaPorIbkr' }]);
+  });
+});
+
+describe('indicarComision con otro motivo — Escenario 5, RN-8.3.2-A, DT-3, DT-6 (QA-05)', () => {
+  it('T9 con 0.98 USD sigue pendiente solo por «anula», con la comisión y sin decisión visible', () => {
+    const indicada = t9Indicada();
+
+    expect(indicada.status).toBe('requiereRevision');
+    expect(indicada.reasons).toEqual([{ code: 'anula', tradeId: '4419382900' }]);
+    expect(indicada.indicatedCommission).toMatchObject({ amount: 0.98, currency: 'USD' });
+    expect(indicada.decision).toBeNull();
+    expect(cambioDePendientes(guardar(T9()).status, indicada.status)).toBe(0);
+  });
+
+  it('Cambiar a 9.80 reemplaza el monto y deja el anterior en la traza como «cambiada»', () => {
+    const { cambio, documento } = indicarComision(t9Indicada(), { amount: 9.8, uid: 'u-pro', ahora: DESPUES, id: 'd-4' });
+
+    expect(cambio).toBe(true);
+    expect(documento.indicatedCommission).toEqual({ amount: 9.8, currency: 'USD', indicatedAt: DESPUES, indicatedBy: 'u-pro' });
+    expect(documento.reasons).toEqual([{ code: 'anula', tradeId: '4419382900' }]);
+    expect(documento.decisionLog).toEqual([{
+      action: 'indicarComision',
+      state: 'cambiada',
+      indicatedCommission: { amount: 0.98, currency: 'USD', indicatedAt: AHORA, indicatedBy: 'u-pro' },
+      changedAt: DESPUES,
+      changedBy: 'u-pro',
+    }]);
+  });
+
+  it('descartar y deshacer T9 la devuelve a Pendientes con la comisión indicada', () => {
+    const indicada = t9Indicada();
+    const descartada = aplicar(indicada, descartar(indicada, { uid: 'u-pro', ahora: AHORA, id: 'd-5' }));
+    expect(descartada.indicatedCommission.amount).toBe(0.98);
+
+    const devuelta = aplicar(descartada, deshacer(descartada, { uid: 'u-pro', ahora: DESPUES, decisionId: 'd-5' }));
+
+    expect(devuelta.status).toBe('requiereRevision');
+    expect(devuelta.reasons).toEqual([{ code: 'anula', tradeId: '4419382900' }]);
+    expect(devuelta.indicatedCommission.amount).toBe(0.98);
+  });
+});
+
+describe('deshacer la comisión indicada — Escenario 3, RN-8.3-G (QA-03)', () => {
+  it('T6 vuelve a Pendientes con «comisión en GBP» y sin la comisión indicada', () => {
+    const indicada = t6Indicada();
+
+    const { cambio, documento } = deshacer(indicada, { uid: 'u-pro', ahora: DESPUES, decisionId: 'd-2' });
+
+    expect(cambio).toBe(true);
+    expect(documento).toMatchObject({
+      status: 'requiereRevision',
+      reasons: [{ code: 'comisionEnOtraDivisa', currency: 'GBP' }],
+      indicatedCommission: null,
+      decision: null,
+    });
+    expect(documento.decisionLog[documento.decisionLog.length - 1]).toMatchObject({
+      id: 'd-2', action: 'indicarComision', state: 'deshecha', undoneAt: DESPUES, undoneBy: 'u-pro',
+    });
+    expect(cambioDePendientes(indicada.status, documento.status)).toBe(1);
+  });
+
+  it('se puede volver a indicar después de deshacer, y deshacer dos veces no tiene efecto doble', () => {
+    const indicada = t6Indicada();
+    const devuelta = aplicar(indicada, deshacer(indicada, { uid: 'u-pro', ahora: DESPUES, decisionId: 'd-2' }));
+
+    expect(deshacer(devuelta, { uid: 'u-pro', ahora: DESPUES, decisionId: 'd-2' })).toEqual({ cambio: false });
+    expect(indicarComision(devuelta, { amount: 2.2, uid: 'u-pro', ahora: DESPUES, id: 'd-6' }).documento.status).toBe('lista');
+  });
+
+  it('deshacer un descarte de la 8.3.1 no toca motivos ni comisión indicada (no los guardó)', () => {
+    const { documento } = deshacer(t6Descartada(), { uid: 'u-pro', ahora: DESPUES, decisionId: 'd-1' });
+
+    expect(documento).not.toHaveProperty('reasons');
+    expect(documento).not.toHaveProperty('indicatedCommission');
+  });
+});
+
+describe('relectura con la comisión indicada — Escenario 4, RN-8.3-I, DT-4 (QA-04)', () => {
+  it('a) IBKR pasa a 1.80 GBP: vuelve a Pendientes con «IBKR cambió» y sin la comisión indicada', () => {
+    const releida = fusionarRelectura(t6Indicada(), leida({ commission: 1.8 }), DESPUES);
+
+    expect(releida.status).toBe('requiereRevision');
+    expect(releida.reasons).toEqual([{ code: 'comisionEnOtraDivisa', currency: 'GBP' }]);
+    expect(releida.indicatedCommission).toBeNull();
+    expect(releida.reviewNote).toBe(NOTAS.ibkrCambio);
+    expect(releida.decision).toBeNull();
+    expect(releida.decisionLog[releida.decisionLog.length - 1]).toMatchObject({ id: 'd-2', state: 'deshechaPorIbkr' });
+  });
+
+  it('b) IBKR pasa a 2.20 USD: queda lista con la de IBKR y la decisión «reemplazada por IBKR»', () => {
+    const releida = fusionarRelectura(t6Indicada(), leida({ commission: 2.2, commissionCurrency: 'USD' }), DESPUES);
+
+    expect(releida.status).toBe('lista');
+    expect(releida.indicatedCommission).toBeNull();
+    expect(releida.decision).toMatchObject({ id: 'd-2', state: ESTADOS_DE_DECISION.reemplazadaPorIbkr, replacedAt: DESPUES });
+  });
+
+  it('c) los mismos datos: sigue lista con 2.15 USD indicada y su decisión vigente', () => {
+    const indicada = t6Indicada();
+
+    const releida = fusionarRelectura(indicada, T6(), DESPUES);
+
+    expect(releida.status).toBe('lista');
+    expect(releida.reasons).toEqual([]);
+    expect(releida.indicatedCommission).toEqual(indicada.indicatedCommission);
+    expect(releida.decision).toEqual(indicada.decision);
+  });
+
+  it('fila de dos motivos con los mismos datos: conserva «anula» y la comisión indicada', () => {
+    const indicada = t9Indicada();
+
+    const releida = fusionarRelectura(indicada, T9(), DESPUES);
+
+    expect(releida.reasons).toEqual([{ code: 'anula', tradeId: '4419382900' }]);
+    expect(releida.indicatedCommission.amount).toBe(0.98);
+    expect(releida.reviewNote).toBeNull();
+  });
+
+  it('DT-4: fila de dos motivos con otro precio: se quita la comisión indicada y lleva «IBKR cambió»', () => {
+    const releida = fusionarRelectura(t9Indicada(), { ...T9(), price: 229 }, DESPUES);
+
+    expect(releida.status).toBe('requiereRevision');
+    expect(releida.reasons).toHaveLength(2);
+    expect(releida.indicatedCommission).toBeNull();
+    expect(releida.reviewNote).toBe(NOTAS.ibkrCambio);
+  });
+
+  it('una operación nueva se guarda sin comisión indicada', () => {
+    expect(guardar(T6()).indicatedCommission).toBeNull();
+  });
+});
+
+describe('filaDeLaBandeja con la comisión indicada — Escenarios 1 y 5', () => {
+  it('lleva el monto y la divisa, sin quién ni cuándo', () => {
+    const fila = filaDeLaBandeja(t9Indicada(), { connectionId: 'c1', tokenLast4: '6666', portfolioAccountId: 'P1' });
+
+    expect(fila.indicatedCommission).toEqual({ amount: 0.98, currency: 'USD' });
+    expect(fila.reasons).toEqual([{ code: 'anula', tradeId: '4419382900' }]);
+  });
+
+  it('una resuelta por la comisión sale con la acción indicarComision', () => {
+    const fila = filaDeLaBandeja(t6Indicada(), { connectionId: 'c1', tokenLast4: '6666', portfolioAccountId: 'P2' });
+
+    expect(fila.decision).toMatchObject({ id: 'd-2', action: 'indicarComision', state: 'vigente' });
+    expect(fila.indicatedCommission).toEqual({ amount: 2.15, currency: 'USD' });
   });
 });

@@ -7,7 +7,11 @@
  * y U7654321 → P2) con la lectura base T1 a T7 más T9; C2 (••••7777,
  * U5550001 → P3) con T20.
  *
+ * HU 8.3.2 — `indicateCommission`, su validación, deshacer y la relectura por
+ * el mismo camino que el worker (`guardarOperaciones`).
+ *
  * @see platform-docs/stories/8.3.1-ver-descartar-pendientes/qa.md
+ * @see platform-docs/stories/8.3.2-indicar-comision-divisa/qa.md
  */
 
 jest.mock('../../firebaseAdmin', () => ({
@@ -27,7 +31,9 @@ jest.mock('../../helpers/subscriptionValidator', () => ({
 
 const { DateTime } = require('luxon');
 const { store } = require('../../__tests__/support/firestoreEnMemoria');
-const { listInbox, discardTrade, undoDecision } = require('../ibkrInboxHandlers');
+const {
+  listInbox, discardTrade, undoDecision, indicateCommission,
+} = require('../ibkrInboxHandlers');
 const { disconnect } = require('../ibkrHandlers');
 const lecturasRepo = require('../../ibkr/ibkrReadsRepository');
 const { clasificarOperacion } = require('../../ibkr/ibkrTradeClassification');
@@ -395,5 +401,200 @@ describe('dejo de sincronizar una cuenta — Escenario 11, RN-8.3-A (QA-13)', ()
 
     expect(error.code).toBe('failed-precondition');
     expect(error.details).toEqual({ causa: 'cuentaNoAsignada' });
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// HU 8.3.2 — Indicar la comisión en la divisa de la operación
+// ─────────────────────────────────────────────────────────────────────────────
+
+const indicar = (amount, tradeId = T6, uid = UID) => indicateCommission(ctx(uid), { connectionId: C1, tradeId, amount });
+const T6_LEIDA = () => LECTURA_C1.find((op) => op.tradeId === T6);
+
+describe('indicateCommission — Escenario 1, RN-8.3-D (QA-01)', () => {
+  it('T6 con 2.15 USD queda lista, pasa a Resueltas con la comisión y el contador baja a 2', async () => {
+    const respuesta = await indicar(2.15);
+
+    expect(respuesta).toEqual({
+      indicated: true,
+      decisionId: expect.any(String),
+      pending: false,
+      reasons: [],
+      indicatedCommission: { amount: 2.15, currency: 'USD' },
+    });
+    expect(doc(`ibkrReads/${C1}/trades/${T6}`)).toMatchObject({
+      status: 'lista', commission: 1.7, commissionCurrency: 'GBP',
+      indicatedCommission: { amount: 2.15, currency: 'USD', indicatedBy: UID },
+    });
+    expect(pendientesDe()).toEqual({ U1234567: 2 });
+
+    const { pending, resolved } = await listInbox(ctx());
+    expect(ids(pending)).toEqual([T9, T4]);
+    expect(ids(resolved)).toEqual([T6]);
+    expect(resolved[0]).toMatchObject({
+      decision: { id: respuesta.decisionId, action: 'indicarComision', state: 'vigente' },
+      indicatedCommission: { amount: 2.15, currency: 'USD' },
+      trade: { commission: 1.7, commissionCurrency: 'GBP' },
+    });
+  });
+
+  it('repetir sobre la ya resuelta no tiene efecto ni cuenta dos veces (DT-6)', async () => {
+    await indicar(2.15);
+
+    expect(await indicar(2.15)).toEqual({
+      indicated: false, decisionId: null, pending: false, reasons: [], indicatedCommission: null,
+    });
+    expect(pendientesDe()).toEqual({ U1234567: 2 });
+  });
+
+  it('T4 (solo anula) no admite indicar comisión: no cambia nada', async () => {
+    expect((await indicar(1, T4)).indicated).toBe(false);
+    expect(doc(`ibkrReads/${C1}/trades/${T4}`).indicatedCommission).toBeNull();
+  });
+});
+
+describe('indicateCommission — monto inválido, Escenario 2, DT-5 (QA-02)', () => {
+  it.each([
+    ['vacío', undefined],
+    ['texto', 'dos'],
+    ['-1', -1],
+    ['-0.01', -0.01],
+    ['infinito', Infinity],
+    ['NaN', NaN],
+    ['número como texto', '2.15'],
+  ])('%s se rechaza con montoInvalido y no cambia nada', async (_nombre, amount) => {
+    const error = await rechazo(indicar(amount));
+
+    expect(error.code).toBe('invalid-argument');
+    expect(error.details).toEqual({ causa: 'montoInvalido' });
+    expect(doc(`ibkrReads/${C1}/trades/${T6}`).status).toBe('requiereRevision');
+    expect(pendientesDe()).toEqual({ U1234567: 2, U7654321: 1 });
+  });
+
+  it('0 y 0.01 se aceptan', async () => {
+    expect((await indicar(0)).indicatedCommission).toEqual({ amount: 0, currency: 'USD' });
+    store.docs.clear();
+    await sembrar();
+    expect((await indicar(0.01)).indicatedCommission).toEqual({ amount: 0.01, currency: 'USD' });
+  });
+});
+
+describe('deshacer la comisión indicada — Escenario 3 (QA-03)', () => {
+  it('T6 vuelve a Pendientes con «comisión en GBP», sin la indicada; volver a indicar funciona', async () => {
+    const { decisionId } = await indicar(2.15);
+
+    const { undone } = await undoDecision(ctx(), { connectionId: C1, tradeId: T6, decisionId });
+
+    expect(undone).toBe(true);
+    const { pending, resolved } = await listInbox(ctx());
+    const t6 = pending.find((fila) => fila.trade.tradeId === T6);
+    expect(t6.reasons).toEqual([{ code: 'comisionEnOtraDivisa', currency: 'GBP' }]);
+    expect(t6.indicatedCommission).toBeNull();
+    expect(resolved).toEqual([]);
+    expect(pendientesDe()).toEqual({ U1234567: 2, U7654321: 1 });
+    expect((await undoDecision(ctx(), { connectionId: C1, tradeId: T6, decisionId })).undone).toBe(false);
+    expect((await indicar(2.2)).indicated).toBe(true);
+  });
+});
+
+describe('IBKR vuelve a traer la operación — Escenario 4, RN-8.3-I, DT-4 (QA-04)', () => {
+  const releer = async (cambios) => {
+    const base = T6_LEIDA();
+    const datos = { ...base, ...cambios };
+    await lecturasRepo.guardarOperaciones(C1, [{ ...datos, ...clasificarOperacion(datos) }], '2026-12-01T07:02:00.000Z');
+    return doc(`ibkrReads/${C1}/trades/${T6}`);
+  };
+
+  it('a) 1.80 GBP: vuelve a Pendientes con «IBKR cambió» y sin la comisión indicada', async () => {
+    await indicar(2.15);
+
+    const releida = await releer({ commission: 1.8 });
+
+    expect(releida).toMatchObject({ status: 'requiereRevision', reviewNote: 'ibkrCambio', indicatedCommission: null, decision: null });
+    expect(await lecturasRepo.pendientesPorCuenta(C1)).toEqual({ U1234567: 2, U7654321: 1 });
+  });
+
+  it('b) 2.20 USD: queda lista con la de IBKR y la decisión «reemplazada por IBKR»', async () => {
+    await indicar(2.15);
+
+    const releida = await releer({ commission: 2.2, commissionCurrency: 'USD' });
+
+    expect(releida).toMatchObject({ status: 'lista', commission: 2.2, indicatedCommission: null });
+    expect(releida.decision.state).toBe('reemplazadaPorIbkr');
+  });
+
+  it('c) los mismos datos: sigue lista con 2.15 USD indicada', async () => {
+    await indicar(2.15);
+
+    const releida = await releer({});
+
+    expect(releida).toMatchObject({ status: 'lista', reasons: [], indicatedCommission: { amount: 2.15 } });
+    expect(releida.decision.state).toBe('vigente');
+    expect(await lecturasRepo.pendientesPorCuenta(C1)).toEqual({ U1234567: 2 });
+  });
+});
+
+describe('dos motivos — Escenario 5, RN-8.3.2-A (QA-05)', () => {
+  it('T9 con 0.98: sigue pendiente por «anula»; Cambiar a 9.80; descartar y deshacer conservan 9.80', async () => {
+    const primera = await indicar(0.98, T9);
+
+    expect(primera).toEqual({
+      indicated: true, decisionId: null, pending: true,
+      reasons: [{ code: 'anula', tradeId: '4419382900' }],
+      indicatedCommission: { amount: 0.98, currency: 'USD' },
+    });
+    expect(pendientesDe()).toEqual({ U1234567: 2, U7654321: 1 });
+
+    expect((await indicar(9.8, T9)).indicatedCommission.amount).toBe(9.8);
+    const { decisionId } = await discardTrade(ctx(), { connectionId: C1, tradeId: T9 });
+    await undoDecision(ctx(), { connectionId: C1, tradeId: T9, decisionId });
+
+    const t9 = (await listInbox(ctx())).pending.find((fila) => fila.trade.tradeId === T9);
+    expect(t9.reasons).toEqual([{ code: 'anula', tradeId: '4419382900' }]);
+    expect(t9.indicatedCommission).toEqual({ amount: 9.8, currency: 'USD' });
+    expect(pendientesDe()).toEqual({ U1234567: 2, U7654321: 1 });
+  });
+});
+
+describe('permisos — Escenario 6, RN-8.3-K (QA-06)', () => {
+  it('«requiere renovar»: se rechaza y la fila no cambia', async () => {
+    store.docs.clear();
+    await sembrar({ c1: { tokenRejectedAt: '2026-11-29T07:00:00.000Z' } });
+
+    const error = await rechazo(indicar(2.15));
+
+    expect(error.code).toBe('failed-precondition');
+    expect(error.details).toMatchObject({ causa: 'conexionNoUtilizable', estado: 'requiereRenovar' });
+    expect(doc(`ibkrReads/${C1}/trades/${T6}`).status).toBe('requiereRevision');
+  });
+
+  it('pasó a Free: rechazado por plan', async () => {
+    mockPlanes[UID] = 'free';
+
+    expect((await rechazo(indicar(2.15))).code).toBe('permission-denied');
+  });
+
+  it('U-OTRO no puede indicar en la conexión de U-PRO; U-NOAUT tampoco', async () => {
+    expect((await rechazo(indicar(2.15, T6, 'u-otro'))).code).toBe('not-found');
+    store.docs.set('featureRollouts/brokerSync', { allowedUids: [UID] });
+    expect((await rechazo(indicar(2.15, T6, 'u-noaut'))).details).toEqual({ causa: 'noAutorizado' });
+    expect(doc(`ibkrReads/${C1}/trades/${T6}`).indicatedCommission).toBeNull();
+  });
+
+  it('«por vencer»: indicar funciona', async () => {
+    store.docs.clear();
+    await sembrar({ c1: { expiresOn: DateTime.fromISO(hoyEnZona()).plus({ days: 5 }).toISODate() } });
+
+    expect((await indicar(2.15)).indicated).toBe(true);
+  });
+
+  it('nada toca transacciones, activos ni cuentas de portafolio (RN-8.3-H)', async () => {
+    const antes = JSON.stringify(['P1', 'P2', 'P3'].map((id) => doc(`portfolioAccounts/${id}`)));
+
+    await indicar(2.15);
+    await indicar(0.98, T9);
+
+    expect([...store.docs.keys()].some((r) => r.startsWith('transactions/') || r.startsWith('assets/'))).toBe(false);
+    expect(JSON.stringify(['P1', 'P2', 'P3'].map((id) => doc(`portfolioAccounts/${id}`)))).toBe(antes);
   });
 });

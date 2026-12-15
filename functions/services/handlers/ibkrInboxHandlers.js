@@ -7,8 +7,10 @@
  *   ve sus filas «en pausa por plan» (Escenario 7, DT-5).
  * - `discardTrade`: descarta una operación pendiente (RN-8.3-F).
  * - `undoDecision`: deshace una decisión vigente (RN-8.3-G).
+ * - `indicateCommission` (HU 8.3.2): indica la comisión en la divisa de la
+ *   operación cuando IBKR la cobró en otra (RN-8.3-D, RN-8.3.2-A).
  *
- * Las dos acciones exigen sesión (router), lista de autorizados, plan, que la
+ * Las acciones exigen sesión (router), lista de autorizados, plan, que la
  * conexión sea del usuario y esté activa o por vencer, y que la cuenta de IBKR
  * de la fila esté asignada (RN-8.3-K). Repetirlas no tiene efecto doble (DT-6).
  * Solo cambian la operación leída y el contador de pendientes de su lectura:
@@ -16,6 +18,7 @@
  *
  * @module services/handlers/ibkrInboxHandlers
  * @see platform-docs/stories/8.3.1-ver-descartar-pendientes/refinamiento.md (T4)
+ * @see platform-docs/stories/8.3.2-indicar-comision-divisa/refinamiento.md (T2)
  */
 
 const crypto = require('crypto');
@@ -25,6 +28,7 @@ const { comprobarAutorizacion } = require('../ibkr/ibkrAccess');
 const repo = require('../ibkr/ibkrConnectionsRepository');
 const lecturasRepo = require('../ibkr/ibkrReadsRepository');
 const bandeja = require('../ibkr/ibkrInboxRules');
+const { ESTADOS } = require('../ibkr/ibkrTradeClassification');
 const { comprobarAcceso, conexionUtilizable, entradaInvalida } = require('./ibkrHandlers');
 
 /** Un `Trade ID` o un id de decisión: texto corto, sin `/` (id de documento). */
@@ -131,8 +135,11 @@ async function aplicarDecision({ uid, connectionId, tradeId, asignadas, decidir 
     const resultado = decidir(operacion, new Date().toISOString());
     if (!resultado.cambio) return resultado;
 
-    tx.set(refOperacion, { ...operacion, ...resultado.documento });
-    const cambio = bandeja.cambioDePendientes(operacion.status, resultado.documento.status);
+    const guardada = { ...operacion, ...resultado.documento };
+    tx.set(refOperacion, guardada);
+    // Con el estado guardado, no el del cambio: un cambio sin `status` no
+    // mueve el contador.
+    const cambio = bandeja.cambioDePendientes(operacion.status, guardada.status);
     if (cambio !== 0) {
       // Solo el contador: el resto de la lectura es del worker.
       tx.update(refLectura, {
@@ -201,8 +208,65 @@ async function undoDecision(context, payload) {
   return { undone: resultado.cambio };
 }
 
+/**
+ * El monto de la comisión: un número finito mayor o igual a 0 (DT-5). Se
+ * guarda tal cual, sin redondear (§4.13).
+ *
+ * @param {unknown} valor
+ * @returns {number}
+ */
+function montoValido(valor) {
+  if (typeof valor !== 'number' || !Number.isFinite(valor) || valor < 0) {
+    throw entradaInvalida('Escribe un monto mayor o igual a 0', { causa: 'montoInvalido' });
+  }
+  return valor;
+}
+
+/**
+ * Indica la comisión en la divisa de la operación, o la cambia (Escenarios 1,
+ * 4 y 5; RN-8.3-D, RN-8.3.2-A, DT-6). Si la operación ya no está pendiente o
+ * no tiene el motivo de comisión, no cambia nada.
+ *
+ * @param {{auth: {uid: string}}} context
+ * @param {{connectionId: string, tradeId: string, amount: number}} payload
+ * @returns {Promise<{indicated: boolean, decisionId: string|null, pending: boolean,
+ *   reasons: object[], indicatedCommission: {amount: number, currency: string|null}|null}>}
+ */
+async function indicateCommission(context, payload) {
+  const uid = context.auth.uid;
+  const { connectionId, tradeId, amount } = payload || {};
+
+  await comprobarAcceso(uid);
+  const { asignadas } = await conexionUtilizable(uid, connectionId);
+  idValido(tradeId, 'La operación', 'operacionRequerida');
+  montoValido(amount);
+
+  const id = crypto.randomUUID();
+  const resultado = await aplicarDecision({
+    uid,
+    connectionId,
+    tradeId,
+    asignadas,
+    decidir: (operacion, ahora) => bandeja.indicarComision(operacion, { amount, uid, ahora, id }),
+  });
+
+  const documento = resultado.documento || null;
+  const pending = Boolean(documento) && documento.status === ESTADOS.requiereRevision;
+  console.log(`[ibkrInboxHandlers][indicateCommission] userId: ${uid}, connectionId: ${connectionId}, tradeId: ${tradeId}, indicada: ${resultado.cambio}, sigue pendiente: ${pending}`);
+  return {
+    indicated: resultado.cambio,
+    decisionId: documento && documento.decision ? documento.decision.id : null,
+    pending,
+    reasons: documento ? documento.reasons : [],
+    indicatedCommission: documento
+      ? { amount: documento.indicatedCommission.amount, currency: documento.indicatedCommission.currency }
+      : null,
+  };
+}
+
 module.exports = {
   listInbox,
   discardTrade,
   undoDecision,
+  indicateCommission,
 };

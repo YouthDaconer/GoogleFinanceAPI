@@ -18,15 +18,25 @@
  * - La bandeja es genérica en el contrato de la fila (`origin`, `reasons`,
  *   `decision`): un canal nuevo aporta filas con esa misma forma (RN-8.3-B).
  *
+ * HU 8.3.2 — Indicar la comisión en la divisa de la operación:
+ * - La comisión indicada va en su propio campo (`indicatedCommission`); la de
+ *   IBKR no se toca y la huella sigue siendo la de IBKR (DT-1).
+ * - `reasons` guarda lo que falta por resolver: indicar quita el motivo de
+ *   comisión (DT-2). Sin otro motivo la operación queda `lista` con una
+ *   decisión que se puede deshacer; con otro, sigue pendiente sin decisión
+ *   visible y se puede Cambiar (RN-8.3.2-A, DT-3, DT-6).
+ * - Cualquier cambio de IBKR quita la comisión indicada (RN-8.3-I, DT-4).
+ *
  * Son funciones puras: las usan el *worker* al guardar y las acciones de la
  * callable. Ninguna toca transacciones, activos ni saldos (RN-8.3-H).
  *
  * @module services/ibkr/ibkrInboxRules
  * @see platform-docs/stories/8.3.1-ver-descartar-pendientes/refinamiento.md (T1)
+ * @see platform-docs/stories/8.3.2-indicar-comision-divisa/refinamiento.md (T1)
  */
 
 const crypto = require('crypto');
-const { ESTADOS, clasificacionDe } = require('./ibkrTradeClassification');
+const { ESTADOS, MOTIVOS, clasificacionDe } = require('./ibkrTradeClassification');
 
 /** Los datos que trae IBKR de una operación, en el formato único (DT-8). */
 const CAMPOS_DE_IBKR = Object.freeze([
@@ -35,8 +45,8 @@ const CAMPOS_DE_IBKR = Object.freeze([
   'commissionCurrency', 'originalTradeId',
 ]);
 
-/** Acciones de la bandeja. La 8.3.2 y la 8.3.3 suman las suyas. */
-const ACCIONES = Object.freeze({ descartar: 'descartar' });
+/** Acciones de la bandeja. La 8.3.3 suma la suya. */
+const ACCIONES = Object.freeze({ descartar: 'descartar', indicarComision: 'indicarComision' });
 
 /** Estados de una decisión. */
 const ESTADOS_DE_DECISION = Object.freeze({
@@ -48,6 +58,8 @@ const ESTADOS_DE_DECISION = Object.freeze({
   deshecha: 'deshecha',
   /** IBKR cambió la operación y sigue requiriendo revisión: solo traza. */
   deshechaPorIbkr: 'deshechaPorIbkr',
+  /** HU 8.3.2: la comisión indicada que reemplazó Cambiar: solo traza (DT-6). */
+  cambiada: 'cambiada',
 });
 
 /** Las decisiones que se ven en Resueltas. */
@@ -83,14 +95,20 @@ function esVigente(decision) {
 /**
  * Lo que se guarda al releer una operación (RN-8.3-I).
  *
+ * - Con los mismos datos y algo decidido (decisión vigente o comisión
+ *   indicada): no cambia nada de lo decidido, ni el estado, ni los motivos que
+ *   faltan, ni la comisión indicada (HU 8.3.2, QA-04 c).
  * - Sin decisión vigente: la operación tal como llega, conservando la decisión
- *   visible y la traza. La nota «IBKR cambió» sigue mientras siga pendiente.
- * - Con decisión vigente y los mismos datos: no cambia nada de lo decidido.
+ *   visible y la traza. La nota «IBKR cambió» sigue mientras siga pendiente, y
+ *   la lleva también una fila con la comisión indicada que IBKR cambió (DT-4).
  * - Con decisión vigente y datos distintos:
  *   - si sigue requiriendo revisión, la decisión se deshace y vuelve a
  *     Pendientes con «IBKR cambió esta operación»;
  *   - si no, toma el estado nuevo (`lista`, o `noCompatible` si cambió el tipo
  *     de activo, DT-7) y la decisión queda «reemplazada por IBKR».
+ *
+ * Con datos distintos la comisión indicada se quita siempre: era para la
+ * operación anterior (HU 8.3.2, DT-4).
  *
  * @param {object|null} existente - El documento guardado, o `null` si es nueva.
  * @param {object} nueva - La operación leída, ya clasificada (`status`, `reasons`).
@@ -99,21 +117,32 @@ function esVigente(decision) {
  */
 function fusionarRelectura(existente, nueva, ahora) {
   const dataHash = huellaDeOperacion(nueva);
-  const base = { ...nueva, dataHash };
+  const base = { ...nueva, dataHash, indicatedCommission: null };
   if (!existente) return { ...base, decision: null, decisionLog: [], reviewNote: null };
 
   const decision = existente.decision || null;
   const decisionLog = existente.decisionLog || [];
+  const indicada = existente.indicatedCommission || null;
+  // DT-8: las operaciones leídas antes de esta HU no tienen huella guardada.
+  const mismosDatos = (existente.dataHash || huellaDeOperacion(existente)) === dataHash;
 
-  if (!esVigente(decision)) {
-    const reviewNote = nueva.status === ESTADOS.requiereRevision ? (existente.reviewNote || null) : null;
-    return { ...base, decision, decisionLog, reviewNote };
+  if (mismosDatos && (esVigente(decision) || indicada)) {
+    const { status, reasons } = clasificacionDe(existente);
+    return {
+      ...base,
+      status,
+      reasons,
+      indicatedCommission: indicada,
+      decision,
+      decisionLog,
+      reviewNote: existente.reviewNote || null,
+    };
   }
 
-  // DT-8: las operaciones leídas antes de esta HU no tienen huella guardada.
-  const huellaAnterior = existente.dataHash || huellaDeOperacion(existente);
-  if (huellaAnterior === dataHash) {
-    return { ...base, status: existente.status, decision, decisionLog, reviewNote: existente.reviewNote || null };
+  if (!esVigente(decision)) {
+    const pendiente = nueva.status === ESTADOS.requiereRevision;
+    const reviewNote = !pendiente ? null : (indicada ? NOTAS.ibkrCambio : (existente.reviewNote || null));
+    return { ...base, decision, decisionLog, reviewNote };
   }
 
   if (nueva.status === ESTADOS.requiereRevision) {
@@ -167,9 +196,87 @@ function descartar(operacion, { uid, ahora, id }) {
 }
 
 /**
+ * Indica la comisión en la divisa de la operación (RN-8.3-D, RN-8.3.2-A).
+ * Solo en una operación pendiente con el motivo de comisión, o que ya tiene la
+ * comisión indicada (Cambiar, DT-6); si no, no cambia nada (DT-6 de la 8.3.1).
+ *
+ * - Sin otro motivo: queda `lista`, sin motivos, con una decisión vigente que
+ *   guarda lo anterior para poder deshacerla (Escenario 1).
+ * - Con otro motivo: sigue pendiente con los demás motivos y sin decisión
+ *   visible (Escenario 5, DT-3).
+ *
+ * La comisión de IBKR no se toca (DT-1) y el monto se guarda sin redondear
+ * (§4.13). El monto ya viene validado (finito y ≥ 0).
+ *
+ * @param {object} operacion - El documento guardado.
+ * @param {{amount: number, uid: string, ahora: string, id: string}} params - `id` de la decisión nueva.
+ * @returns {{cambio: boolean, documento?: object}} `documento`: los campos a actualizar.
+ */
+function indicarComision(operacion, { amount, uid, ahora, id }) {
+  const { status, reasons } = clasificacionDe(operacion);
+  if (status !== ESTADOS.requiereRevision) return { cambio: false };
+  const anterior = operacion.indicatedCommission || null;
+  const conMotivo = reasons.some((motivo) => motivo.code === MOTIVOS.comisionEnOtraDivisa);
+  if (!conMotivo && !anterior) return { cambio: false };
+
+  const indicatedCommission = { amount, currency: operacion.currency ?? null, indicatedAt: ahora, indicatedBy: uid };
+  const faltan = reasons.filter((motivo) => motivo.code !== MOTIVOS.comisionEnOtraDivisa);
+  const decisionLog = [...(operacion.decisionLog || [])];
+  if (anterior) {
+    decisionLog.push({
+      action: ACCIONES.indicarComision,
+      state: ESTADOS_DE_DECISION.cambiada,
+      indicatedCommission: anterior,
+      changedAt: ahora,
+      changedBy: uid,
+    });
+  }
+  const dataHash = operacion.dataHash || huellaDeOperacion(operacion);
+
+  if (faltan.length > 0) {
+    return {
+      cambio: true,
+      documento: { status: ESTADOS.requiereRevision, reasons: faltan, indicatedCommission, dataHash, decisionLog },
+    };
+  }
+
+  // Una decisión que se veía como «reemplazada por IBKR» deja su sitio.
+  if (operacion.decision) decisionLog.push(operacion.decision);
+  return {
+    cambio: true,
+    documento: {
+      status: ESTADOS.lista,
+      reasons: [],
+      indicatedCommission,
+      dataHash,
+      reviewNote: null,
+      decision: {
+        id,
+        action: ACCIONES.indicarComision,
+        state: ESTADOS_DE_DECISION.vigente,
+        decidedAt: ahora,
+        decidedBy: uid,
+        previous: {
+          status: ESTADOS.requiereRevision,
+          reviewNote: operacion.reviewNote || null,
+          reasons,
+          indicatedCommission: anterior,
+        },
+      },
+      decisionLog,
+    },
+  };
+}
+
+/**
  * Deshace una decisión vigente: la operación vuelve a su estado anterior, con
  * sus motivos (RN-8.3-G). Con otro `decisionId`, o si la decisión ya no está
  * vigente, no cambia nada (QA-04, DT-6).
+ *
+ * HU 8.3.2: si la decisión guardó los motivos y la comisión indicada, los
+ * devuelve; así la de comisión vuelve a Pendientes con su motivo y sin la
+ * comisión indicada (Escenario 3). Descartar no los guarda porque no los toca:
+ * deshacerlo devuelve la fila con la comisión indicada (Escenario 5, DT-3).
  *
  * @param {object} operacion - El documento guardado.
  * @param {{uid: string, ahora: string, decisionId: string}} params
@@ -180,18 +287,18 @@ function deshacer(operacion, { uid, ahora, decisionId }) {
   if (!esVigente(decision) || decision.id !== decisionId) return { cambio: false };
 
   const previo = decision.previous || {};
-  return {
-    cambio: true,
-    documento: {
-      status: previo.status || ESTADOS.requiereRevision,
-      reviewNote: previo.reviewNote || null,
-      decision: null,
-      decisionLog: [
-        ...(operacion.decisionLog || []),
-        { ...decision, state: ESTADOS_DE_DECISION.deshecha, undoneAt: ahora, undoneBy: uid },
-      ],
-    },
+  const documento = {
+    status: previo.status || ESTADOS.requiereRevision,
+    reviewNote: previo.reviewNote || null,
+    decision: null,
+    decisionLog: [
+      ...(operacion.decisionLog || []),
+      { ...decision, state: ESTADOS_DE_DECISION.deshecha, undoneAt: ahora, undoneBy: uid },
+    ],
   };
+  if (Array.isArray(previo.reasons)) documento.reasons = previo.reasons;
+  if (previo.indicatedCommission !== undefined) documento.indicatedCommission = previo.indicatedCommission;
+  return { cambio: true, documento };
 }
 
 /**
@@ -238,8 +345,9 @@ function pendientesPorCuenta(operaciones) {
 }
 
 /**
- * La fila que ve el navegador: origen, cuentas, la operación, sus motivos y su
- * decisión (RN-8.3-B). Sin la traza ni quién decidió: es el propio usuario.
+ * La fila que ve el navegador: origen, cuentas, la operación, sus motivos, la
+ * comisión indicada (HU 8.3.2) y su decisión (RN-8.3-B). Sin la traza ni quién
+ * decidió: es el propio usuario.
  *
  * @param {object} operacion
  * @param {{connectionId: string, tokenLast4: string|null, portfolioAccountId: string|null}} contexto
@@ -270,6 +378,10 @@ function filaDeLaBandeja(operacion, { connectionId, tokenLast4, portfolioAccount
     status,
     reasons,
     reviewNote: operacion.reviewNote || null,
+    // HU 8.3.2: lo que indicó el usuario; quién y cuándo no hacen falta.
+    indicatedCommission: operacion.indicatedCommission
+      ? { amount: operacion.indicatedCommission.amount, currency: operacion.indicatedCommission.currency }
+      : null,
     decision: decision
       ? {
         id: decision.id,
@@ -292,6 +404,7 @@ module.exports = {
   huellaDeOperacion,
   fusionarRelectura,
   descartar,
+  indicarComision,
   deshacer,
   cambioDePendientes,
   ajustarPendientes,
