@@ -21,7 +21,8 @@
  *    operaciones por `Trade ID`, sin duplicar (RN-8.2-G). Cada operación con su
  *    estado y sus motivos (HU 8.2.2, RN-8.2.2-B).
  * 6. Avanza al siguiente tramo, o cierra la lectura como completa con su
- *    resumen (RN-8.2-H, DT-9).
+ *    resumen (RN-8.2-H, DT-9). HU 8.3.1: el avance lleva las pendientes de la
+ *    bandeja por cuenta (`pendingByAccount`, DT-3), recontadas tras guardar.
  *
  * Si un tramo falla, la lectura termina `incompleta` (conserva lo leído) o
  * `fallida` («rechazada»), según `desenlaceDelFallo` (RN-8.2.3-A, DT-6).
@@ -34,6 +35,7 @@
  * @see platform-docs/stories/8.2.1-leer-ultimo-ano-ibkr/refinamiento.md (T6)
  * @see platform-docs/stories/8.2.2-operaciones-no-utilizables-ibkr/refinamiento.md (T2)
  * @see platform-docs/stories/8.2.3-historico-completo-ibkr/refinamiento.md (T6)
+ * @see platform-docs/stories/8.3.1-ver-descartar-pendientes/refinamiento.md (T3)
  */
 
 const admin = require('../firebaseAdmin');
@@ -238,14 +240,26 @@ function operacionesAGuardar(xml, desde, asignadas, periodoDesde = desde) {
 }
 
 /**
+ * Las pendientes de la bandeja, si el tramo las recontó (HU 8.3.1, DT-3). Un
+ * tramo saltado no guarda nada y no las toca.
+ *
+ * @param {Record<string, number>|undefined} pendientes
+ * @returns {object}
+ */
+function conPendientes(pendientes) {
+  return pendientes ? { pendingByAccount: pendientes } : {};
+}
+
+/**
  * Deja el siguiente tramo en cola: la escritura dispara el *worker* (DT-2).
  *
  * @param {object} lectura
- * @param {{hasta: string|null, cantidad: number, cuentas: string[]}} avance - `hasta` es `null` si el tramo se saltó sin leer nada.
+ * @param {{hasta: string|null, cantidad: number, cuentas: string[], pendientes?: Record<string, number>}} avance
+ *   `hasta` es `null` si el tramo se saltó sin leer nada.
  * @param {string} ahora - ISO
  * @returns {Promise<boolean>} `false` si la lectura ya no es la vigente.
  */
-async function pasarAlSiguienteTramo(lectura, { hasta, cantidad, cuentas }, ahora) {
+async function pasarAlSiguienteTramo(lectura, { hasta, cantidad, cuentas, pendientes }, ahora) {
   const refLectura = lecturasRepo.refLectura(lectura.connectionId);
   const refInstantanea = lecturasRepo.refInstantanea(lectura.connectionId);
 
@@ -263,6 +277,7 @@ async function pasarAlSiguienteTramo(lectura, { hasta, cantidad, cuentas }, ahor
       readUntil: hasta,
       count: (actual.count || 0) + cantidad,
       heartbeatAt: ahora,
+      ...conPendientes(pendientes),
     });
     return true;
   });
@@ -274,12 +289,12 @@ async function pasarAlSiguienteTramo(lectura, { hasta, cantidad, cuentas }, ahor
  * instantánea.
  *
  * @param {object} lectura
- * @param {{hasta: string, cantidad: number, cuentas: string[], summary: object}} resultado
+ * @param {{hasta: string, cantidad: number, cuentas: string[], summary: object, pendientes?: Record<string, number>}} resultado
  * @param {string} ahora - ISO
  * @returns {Promise<number|null>} Las operaciones de toda la lectura, o `null`
  *   si ya no es la vigente.
  */
-async function cerrarComoCompleta(lectura, { hasta, cantidad, cuentas, summary }, ahora) {
+async function cerrarComoCompleta(lectura, { hasta, cantidad, cuentas, summary, pendientes }, ahora) {
   const { userId, connectionId } = lectura;
   const refLectura = lecturasRepo.refLectura(connectionId);
   const refInstantanea = lecturasRepo.refInstantanea(connectionId);
@@ -305,6 +320,7 @@ async function cerrarComoCompleta(lectura, { hasta, cantidad, cuentas, summary }
       count: total,
       error: null,
       summary,
+      ...conPendientes(pendientes),
       accountsInQuery: cuentasDeLaConsulta,
       lastSuccess: { at: ahora, from: actual.from, to: hasta, count: total },
     });
@@ -423,9 +439,10 @@ async function ejecutarTramo(lectura, { ahora = () => new Date(), esperar } = {}
     }
     const momento = ahora().toISOString();
     await lecturasRepo.guardarOperaciones(connectionId, operaciones, momento);
+    const pendientes = await lecturasRepo.pendientesPorCuenta(connectionId);
 
     const hasta = (periodo && periodo.hasta && periodo.hasta < tramo.hasta) ? periodo.hasta : tramo.hasta;
-    const avance = { hasta, cantidad: operaciones.length, cuentas };
+    const avance = { hasta, cantidad: operaciones.length, cuentas, pendientes };
     const esElUltimo = chunkIndex === tramos.length - 1;
     const resultado = esElUltimo
       ? await cerrarComoCompleta(lectura, {

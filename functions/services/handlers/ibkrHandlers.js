@@ -614,6 +614,10 @@ async function listReadTrades(context, payload) {
 }
 
 module.exports = {
+  // HU 8.3.1: las acciones de la bandeja (`ibkrInboxHandlers`) comprueban lo mismo.
+  comprobarAcceso,
+  conexionUtilizable,
+  entradaInvalida,
   validateConnection,
   saveConnection,
   updateAssignments,

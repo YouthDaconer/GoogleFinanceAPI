@@ -11,9 +11,13 @@
  * HU 8.2.1 suma `startRead` (pone en cola una lectura; la corre
  * `ibkrReadWorker`) y `listReadTrades` (lo leído, por páginas).
  *
+ * HU 8.3.1 suma la Bandeja de operaciones: `listInbox`, `discardTrade` y
+ * `undoDecision` (`services/handlers/ibkrInboxHandlers.js`).
+ *
  * @module services/unified/ibkrOperations
  * @see platform-docs/stories/8.1-conectar-cuenta-ibkr/refinamiento.md (T7)
  * @see platform-docs/stories/8.2.1-leer-ultimo-ano-ibkr/refinamiento.md (T8)
+ * @see platform-docs/stories/8.3.1-ver-descartar-pendientes/refinamiento.md (T5)
  */
 
 const { onCall, HttpsError } = require('firebase-functions/v2/https');
@@ -21,6 +25,7 @@ const { defineSecret } = require('firebase-functions/params');
 const { rateLimiter } = require('../../utils/rateLimiter');
 const { getRateLimitConfig } = require('../../config/rateLimits');
 const ibkrHandlers = require('../handlers/ibkrHandlers');
+const ibkrInboxHandlers = require('../handlers/ibkrInboxHandlers');
 
 /**
  * DT-7: las peticiones a IBKR salen por el relevo de la API de AWS, que solo
@@ -44,6 +49,9 @@ const ACTION_HANDLERS = {
   disconnect: ibkrHandlers.disconnect,
   startRead: ibkrHandlers.startRead,
   listReadTrades: ibkrHandlers.listReadTrades,
+  listInbox: ibkrInboxHandlers.listInbox,
+  discardTrade: ibkrInboxHandlers.discardTrade,
+  undoDecision: ibkrInboxHandlers.undoDecision,
 };
 
 const VALID_ACTIONS = Object.keys(ACTION_HANDLERS);
@@ -60,6 +68,9 @@ const RATE_LIMIT_KEYS = {
   disconnect: 'ibkrDisconnect',
   startRead: 'ibkrStartRead',
   listReadTrades: 'ibkrListReadTrades',
+  listInbox: 'ibkrListInbox',
+  discardTrade: 'ibkrDiscardTrade',
+  undoDecision: 'ibkrUndoDecision',
 };
 
 const ibkrOperations = onCall(FUNCTION_CONFIG, async (request) => {

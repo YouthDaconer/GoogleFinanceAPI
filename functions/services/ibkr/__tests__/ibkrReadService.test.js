@@ -11,6 +11,11 @@
  *
  * @see platform-docs/stories/8.2.1-leer-ultimo-ano-ibkr/qa.md
  * @see platform-docs/stories/8.2.3-historico-completo-ibkr/qa.md
+ *
+ * HU 8.3.1 — La relectura respeta lo decidido en la bandeja y lleva las
+ * pendientes por cuenta en la lectura (RN-8.3-I, DT-3).
+ *
+ * @see platform-docs/stories/8.3.1-ver-descartar-pendientes/qa.md
  */
 
 jest.mock('../../firebaseAdmin', () => ({
@@ -38,6 +43,7 @@ const { ejecutarTramo } = require('../ibkrReadService');
 const { esLanzamiento, FUNCTION_CONFIG } = require('../ibkrReadWorker');
 const { tramosDeLectura, ultimoDiaPublicado } = require('../ibkrConnectionRules');
 const lecturasRepo = require('../ibkrReadsRepository');
+const bandeja = require('../ibkrInboxRules');
 
 const T_A = '100000000000000000006666';
 const UID = 'u-pro';
@@ -636,7 +642,7 @@ describe('leo varios años — HU 8.2.3 Escenario 1, RN-8.2-C (QA-01)', () => {
     expect(lectura).toMatchObject({
       status: 'terminada', readUntil: '2026-11-26', count: 412, error: null,
       lastSuccess: { at: AHORA.toISOString(), from: DESDE_H1, to: '2026-11-26', count: 412 },
-      summary: { total: 412, lista: 412, requiereRevision: 0, noCompatible: 0 },
+      summary: { total: 412, lista: 412, requiereRevision: 0, noCompatible: 0, descartada: 0 },
     });
     const fronteras = TRAMOS_H1.slice(0, -1).flatMap((t) => [t.hasta, masDias(t.hasta, 1)]);
     fronteras.forEach((fecha) => {
@@ -975,5 +981,79 @@ describe('el token sigue siendo un secreto en varios tramos — HU 8.2.3 DT-5, R
     expect(JSON.stringify(instantanea)).not.toContain(T_A);
     expect(JSON.stringify([...store.docs.values()])).not.toContain(T_A);
     expect(doc(`ibkrReads/${C1}/private/snapshot`)).toBeUndefined();
+  });
+});
+
+// ---------------------------------------------------------------------------
+
+describe('la bandeja al releer — HU 8.3.1 Escenario 4, RN-8.3-I (QA-05, QA-10)', () => {
+  const T6_ID = '4419382730';
+  const rutaT6 = `ibkrReads/${C1}/trades/${T6_ID}`;
+  const conT6 = (cambios) => R1.map((f) => (f.tradeID === T6_ID ? { ...f, ...cambios } : f));
+
+  /** Descarta T6 como lo haría la bandeja, con su ajuste del contador. */
+  function descartarT6() {
+    const { documento } = bandeja.descartar(doc(rutaT6), { uid: UID, ahora: AHORA.toISOString(), id: 'd-6' });
+    store.docs.set(rutaT6, { ...doc(rutaT6), ...documento });
+    const lectura = doc(`ibkrReads/${C1}`);
+    store.docs.set(`ibkrReads/${C1}`, {
+      ...lectura, pendingByAccount: bandeja.ajustarPendientes(lectura.pendingByAccount, 'U7654321', -1),
+    });
+  }
+
+  beforeEach(async () => {
+    mockObtenerInforme.mockResolvedValue(informe(R1));
+    await leer();
+  });
+
+  it('la lectura deja las pendientes por cuenta: T4 en U1234567 y T6 en U7654321', () => {
+    expect(doc(`ibkrReads/${C1}`).pendingByAccount).toEqual({ U1234567: 1, U7654321: 1 });
+    expect(doc(rutaT6)).toMatchObject({ status: 'requiereRevision', decision: null, decisionLog: [], reviewNote: null });
+    expect(doc(rutaT6).dataHash).toEqual(expect.any(String));
+  });
+
+  it('c) releer con los mismos datos: T6 sigue descartada, con su decisión, y no cuenta como pendiente', async () => {
+    descartarT6();
+
+    const { lectura } = await leer();
+
+    expect(doc(rutaT6)).toMatchObject({ status: 'descartada', decision: { id: 'd-6', state: 'vigente' } });
+    expect(lectura.pendingByAccount).toEqual({ U1234567: 1 });
+    expect(operacionesLeidas()).toHaveLength(7);
+  });
+
+  it('a) comisión 1.80 GBP: T6 vuelve a Pendientes con «IBKR cambió esta operación» y cuenta otra vez', async () => {
+    descartarT6();
+    mockObtenerInforme.mockResolvedValue(informe(conT6({ ibCommission: '-1.80' })));
+
+    const { lectura } = await leer();
+
+    expect(doc(rutaT6)).toMatchObject({
+      status: 'requiereRevision', commission: 1.8, decision: null, reviewNote: 'ibkrCambio',
+      reasons: [{ code: 'comisionEnOtraDivisa', currency: 'GBP' }],
+    });
+    expect(doc(rutaT6).decisionLog).toEqual([expect.objectContaining({ id: 'd-6', state: 'deshechaPorIbkr' })]);
+    expect(lectura.pendingByAccount).toEqual({ U1234567: 1, U7654321: 1 });
+  });
+
+  it('b) comisión 1.70 USD: T6 queda lista, la decisión «reemplazada por IBKR» y nada toca el portafolio (QA-10)', async () => {
+    descartarT6();
+    const antes = JSON.stringify([doc('portfolioAccounts/P1'), doc('portfolioAccounts/P2')]);
+    mockObtenerInforme.mockResolvedValue(informe(conT6({ ibCommissionCurrency: 'USD' })));
+
+    const { lectura } = await leer();
+
+    expect(doc(rutaT6)).toMatchObject({ status: 'lista', reasons: [], decision: { id: 'd-6', state: 'reemplazadaPorIbkr' } });
+    expect(lectura.pendingByAccount).toEqual({ U1234567: 1 });
+    expect([...store.docs.keys()].some((r) => r.startsWith('transactions/') || r.startsWith('assets/'))).toBe(false);
+    expect(JSON.stringify([doc('portfolioAccounts/P1'), doc('portfolioAccounts/P2')])).toBe(antes);
+  });
+
+  it('el resumen al completar cuenta la descartada aparte (DT-2)', async () => {
+    descartarT6();
+
+    const { lectura } = await leer();
+
+    expect(lectura.summary).toEqual({ total: 7, lista: 4, requiereRevision: 1, noCompatible: 1, descartada: 1 });
   });
 });

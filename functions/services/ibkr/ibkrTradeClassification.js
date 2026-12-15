@@ -8,6 +8,7 @@
  * | `lista`            | Acción o ETF sin nada que revisar                       |
  * | `requiereRevision` | Anula otra operación, o la comisión va en otra divisa   |
  * | `noCompatible`     | El activo no es una acción ni un ETF (RN-8.2.2-A)       |
+ * | `descartada`       | El usuario la descartó en la bandeja (HU 8.3.1)         |
  *
  * - «No compatible» prevalece: una opción anulada es «no compatible», con el
  *   tipo de activo como único motivo (RN-8.2.2-A).
@@ -18,13 +19,18 @@
  *
  * @module services/ibkr/ibkrTradeClassification
  * @see platform-docs/stories/8.2.2-operaciones-no-utilizables-ibkr/refinamiento.md (T1)
+ * @see platform-docs/stories/8.3.1-ver-descartar-pendientes/refinamiento.md (T1)
  */
 
-/** Estados de una operación leída (RN-8.2-F). */
+/**
+ * Estados de una operación leída (RN-8.2-F). HU 8.3.1 suma `descartada`: no
+ * sale de la clasificación sino de una decisión en la bandeja (RN-8.3-F, DT-2).
+ */
 const ESTADOS = Object.freeze({
   lista: 'lista',
   requiereRevision: 'requiereRevision',
   noCompatible: 'noCompatible',
+  descartada: 'descartada',
 });
 
 /** Códigos de los motivos. */

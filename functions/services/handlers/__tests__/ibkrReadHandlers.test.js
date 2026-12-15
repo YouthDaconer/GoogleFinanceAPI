@@ -326,7 +326,7 @@ describe('listReadTrades — la vista (Escenarios 1 y 12, QA-01, QA-15)', () => 
       trades: [],
       nextCursor: null,
       total: 0,
-      summary: { total: 0, lista: 0, requiereRevision: 0, noCompatible: 0 },
+      summary: { total: 0, lista: 0, requiereRevision: 0, noCompatible: 0, descartada: 0 },
     });
   });
 
@@ -522,7 +522,7 @@ describe('listReadTrades — cada operación con su estado (HU 8.2.2 Escenario 1
   it('resumen «Total 7 · Listas 4 · Requieren revisión 2 · No compatibles 1»', async () => {
     const { summary, total } = await listReadTrades(ctx(), { connectionId: C1 });
 
-    expect(summary).toEqual({ total: 7, lista: 4, requiereRevision: 2, noCompatible: 1 });
+    expect(summary).toEqual({ total: 7, lista: 4, requiereRevision: 2, noCompatible: 1, descartada: 0 });
     expect(total).toBe(7);
   });
 
@@ -552,7 +552,7 @@ describe('listReadTrades — cada operación con su estado (HU 8.2.2 Escenario 1
 describe('listReadTrades — filtros por estado y cuenta (HU 8.2.2 Escenario 4, QA-04)', () => {
   beforeEach(() => leerBase822());
 
-  const RESUMEN_BASE = { total: 7, lista: 4, requiereRevision: 2, noCompatible: 1 };
+  const RESUMEN_BASE = { total: 7, lista: 4, requiereRevision: 2, noCompatible: 1, descartada: 0 };
 
   it.each([
     ['Todos · Todas', {}, ['4419382701', '4419382702', '4419382711', '4419382712', '4419382720', '4419382730', '4419382740']],
@@ -608,7 +608,7 @@ describe('listReadTrades — el resumen solo cuenta las cuentas asignadas (HU 8.
   it('con U7654321 en «no sincronizar»: «Total 6 · Listas 4 · Requieren revisión 1 · No compatibles 1»', async () => {
     const { summary } = await listReadTrades(ctx(), { connectionId: C1 });
 
-    expect(summary).toEqual({ total: 6, lista: 4, requiereRevision: 1, noCompatible: 1 });
+    expect(summary).toEqual({ total: 6, lista: 4, requiereRevision: 1, noCompatible: 1, descartada: 0 });
   });
 
   it('pedir la cuenta que ya no está asignada da una lista vacía, sin mostrar T6', async () => {
@@ -638,6 +638,6 @@ describe('listReadTrades — operaciones leídas antes de la HU 8.2.2 (DT-1)', (
   it('el resumen las cuenta como «lista» hasta releer', async () => {
     const { summary } = await listReadTrades(ctx(), { connectionId: C1 });
 
-    expect(summary).toEqual({ total: 7, lista: 7, requiereRevision: 0, noCompatible: 0 });
+    expect(summary).toEqual({ total: 7, lista: 7, requiereRevision: 0, noCompatible: 0, descartada: 0 });
   });
 });

@@ -51,6 +51,11 @@ const RATE_LIMITS = {
   // (RN-8.2.1-B); ver lo leído pasa páginas, así que admite más.
   ibkrStartRead: { limit: 10, windowMs: 60000 },
   ibkrListReadTrades: { limit: 60, windowMs: 60000 },
+  // HU 8.3.1: la Bandeja de operaciones. Ver la bandeja es como ver lo leído;
+  // descartar y deshacer son clics de una persona.
+  ibkrListInbox: { limit: 60, windowMs: 60000 },
+  ibkrDiscardTrade: { limit: 30, windowMs: 60000 },
+  ibkrUndoDecision: { limit: 30, windowMs: 60000 },
 
   // ═══════════════════════════════════════════════════════════════
   // 🟡 Operaciones de Lectura

@@ -23,16 +23,23 @@
  *   *token* cifrado, la consulta y las cuentas con que empezó una lectura de
  *   varios tramos. No tiene `match` en `firestore.rules`, así que el cliente no
  *   la ve; Desconectar la borra con todo lo demás (`recursiveDelete`).
+ * - HU 8.3.1: cada operación es una fila de la bandeja (DT-1). Releer conserva
+ *   lo decidido o lo deshace si IBKR cambió la operación (`fusionarRelectura`,
+ *   RN-8.3-I), así que guardar lee antes lo que ya existe. Las pendientes se
+ *   consultan por `status` y las resueltas por `decision.state`, con índices
+ *   simples. Desconectar borra filas y decisiones (RN-8.3-L).
  *
  * @module services/ibkr/ibkrReadsRepository
  * @see platform-docs/stories/8.2.1-leer-ultimo-ano-ibkr/refinamiento.md (T5)
  * @see platform-docs/stories/8.2.2-operaciones-no-utilizables-ibkr/refinamiento.md (T3)
  * @see platform-docs/stories/8.2.3-historico-completo-ibkr/refinamiento.md (T6)
+ * @see platform-docs/stories/8.3.1-ver-descartar-pendientes/refinamiento.md (T2)
  */
 
 const admin = require('../firebaseAdmin');
 const { TAMANO_LOTE } = require('./ibkrConfig');
 const { ESTADOS } = require('./ibkrTradeClassification');
+const bandeja = require('./ibkrInboxRules');
 
 const LECTURAS = 'ibkrReads';
 const OPERACIONES = 'trades';
@@ -42,6 +49,9 @@ const RECORRIDO_POR_CONSULTA = 200;
 
 /** Tope de valores de un filtro `in` de Firestore. */
 const MAXIMO_IN = 30;
+
+/** Tope de filas por pestaña y conexión en la bandeja (HU 8.3.1, DT-4). */
+const TOPE_FILAS_BANDEJA = 500;
 
 function db() {
   return admin.firestore();
@@ -91,18 +101,27 @@ function claveDeOrden(operacion) {
 /**
  * Guarda las operaciones de una lectura, en lotes de hasta 500.
  *
+ * HU 8.3.1: cada lote lee antes lo que ya existe y lo fusiona con lo leído
+ * (`fusionarRelectura`): una decisión de la bandeja sobrevive a la relectura si
+ * IBKR no cambió la operación, y se deshace o se reemplaza si la cambió
+ * (RN-8.3-I).
+ *
  * @param {string} connectionId
- * @param {object[]} operaciones - En el formato único (`leerOperaciones`).
+ * @param {object[]} operaciones - En el formato único (`leerOperaciones`), ya clasificadas.
  * @param {string} ahora - ISO de la lectura.
  * @returns {Promise<number>} Cuántas se guardaron.
  */
 async function guardarOperaciones(connectionId, operaciones, ahora) {
   const coleccion = refOperaciones(connectionId);
   for (let inicio = 0; inicio < operaciones.length; inicio += TAMANO_LOTE) {
+    const lote = operaciones.slice(inicio, inicio + TAMANO_LOTE);
+    const refs = lote.map((operacion) => coleccion.doc(idDeOperacion(operacion.tradeId)));
+    const existentes = await db().getAll(...refs);
     const batch = db().batch();
-    operaciones.slice(inicio, inicio + TAMANO_LOTE).forEach((operacion) => {
-      batch.set(coleccion.doc(idDeOperacion(operacion.tradeId)), {
-        ...operacion,
+    lote.forEach((operacion, i) => {
+      const existente = existentes[i] && existentes[i].exists ? existentes[i].data() : null;
+      batch.set(refs[i], {
+        ...bandeja.fusionarRelectura(existente, operacion, ahora),
         sortKey: claveDeOrden(operacion),
         lastReadAt: ahora,
       });
@@ -194,22 +213,78 @@ async function contarConEstado(connectionId, cuentas, estado) {
  * El resumen por estado de todo lo leído de las cuentas asignadas, sin los
  * filtros de la vista (RN-8.2.2-C).
  *
- * «Lista» es el total menos las otras dos: así cuentan como lista las
+ * «Lista» es el total menos las demás: así cuentan como lista las
  * operaciones leídas antes de la HU 8.2.2, que no tienen estado guardado
- * hasta releer (DT-1).
+ * hasta releer (DT-1). HU 8.3.1 (DT-2): las descartadas se cuentan aparte para
+ * no inflar «Listas».
  *
  * @param {string} connectionId
  * @param {string[]} cuentas - Cuentas de IBKR asignadas ahora.
- * @returns {Promise<{total: number, lista: number, requiereRevision: number, noCompatible: number}>}
+ * @returns {Promise<{total: number, lista: number, requiereRevision: number, noCompatible: number, descartada: number}>}
  */
 async function resumenDeOperaciones(connectionId, cuentas) {
-  if (cuentas.length === 0) return { total: 0, lista: 0, requiereRevision: 0, noCompatible: 0 };
-  const [total, requiereRevision, noCompatible] = await Promise.all([
+  if (cuentas.length === 0) return { total: 0, lista: 0, requiereRevision: 0, noCompatible: 0, descartada: 0 };
+  const [total, requiereRevision, noCompatible, descartada] = await Promise.all([
     contarOperaciones(connectionId, cuentas),
     contarConEstado(connectionId, cuentas, ESTADOS.requiereRevision),
     contarConEstado(connectionId, cuentas, ESTADOS.noCompatible),
+    contarConEstado(connectionId, cuentas, ESTADOS.descartada),
   ]);
-  return { total, lista: total - requiereRevision - noCompatible, requiereRevision, noCompatible };
+  return {
+    total,
+    lista: total - requiereRevision - noCompatible - descartada,
+    requiereRevision,
+    noCompatible,
+    descartada,
+  };
+}
+
+/**
+ * Pendientes de la bandeja por cuenta de IBKR, de todas las cuentas de la
+ * conexión (HU 8.3.1, DT-3). El navegador suma solo las asignadas ahora.
+ *
+ * @param {string} connectionId
+ * @returns {Promise<Record<string, number>>}
+ */
+async function pendientesPorCuenta(connectionId) {
+  const snapshot = await refOperaciones(connectionId)
+    .where('status', '==', ESTADOS.requiereRevision)
+    .get();
+  return bandeja.pendientesPorCuenta(snapshot.docs.map((doc) => doc.data()));
+}
+
+/**
+ * Las filas de la bandeja de una conexión: las pendientes y las resueltas,
+ * las más recientes primero (HU 8.3.1). Sin `orderBy` en la consulta, para no
+ * necesitar índices compuestos: se ordena en memoria, con un tope por pestaña
+ * (DT-4).
+ *
+ * @param {string} connectionId
+ * @returns {Promise<{pendientes: object[], resueltas: object[], recortada: boolean}>}
+ *   `recortada`: alguna pestaña llegó al tope.
+ */
+async function filasDeLaBandeja(connectionId) {
+  const [pendientesSnap, resueltasSnap] = await Promise.all([
+    refOperaciones(connectionId)
+      .where('status', '==', ESTADOS.requiereRevision)
+      .limit(TOPE_FILAS_BANDEJA + 1)
+      .get(),
+    refOperaciones(connectionId)
+      .where('decision.state', 'in', bandeja.DECISIONES_RESUELTAS)
+      .limit(TOPE_FILAS_BANDEJA + 1)
+      .get(),
+  ]);
+  const recortada = pendientesSnap.docs.length > TOPE_FILAS_BANDEJA
+    || resueltasSnap.docs.length > TOPE_FILAS_BANDEJA;
+
+  const pendientes = pendientesSnap.docs.map((doc) => doc.data())
+    .sort((a, b) => String(b.sortKey || '').localeCompare(String(a.sortKey || '')))
+    .slice(0, TOPE_FILAS_BANDEJA);
+  const fechaDeDecision = (operacion) => operacion.decision.replacedAt || operacion.decision.decidedAt || '';
+  const resueltas = resueltasSnap.docs.map((doc) => doc.data())
+    .sort((a, b) => String(fechaDeDecision(b)).localeCompare(String(fechaDeDecision(a))))
+    .slice(0, TOPE_FILAS_BANDEJA);
+  return { pendientes, resueltas, recortada };
 }
 
 /**
@@ -235,5 +310,8 @@ module.exports = {
   paginaDeOperaciones,
   contarOperaciones,
   resumenDeOperaciones,
+  pendientesPorCuenta,
+  filasDeLaBandeja,
   borrarLecturas,
+  TOPE_FILAS_BANDEJA,
 };

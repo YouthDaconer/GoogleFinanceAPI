@@ -252,6 +252,8 @@ describe('getRateLimitConfig', () => {
       'ibkrValidateConnection', 'ibkrSaveConnection', 'ibkrUpdateAssignments', 'ibkrDisconnect',
       // HU 8.2.1: leer y ver las operaciones de IBKR
       'ibkrStartRead', 'ibkrListReadTrades',
+      // HU 8.3.1: la Bandeja de operaciones
+      'ibkrListInbox', 'ibkrDiscardTrade', 'ibkrUndoDecision',
     ];
 
     expectedFunctions.forEach(fn => {
@@ -260,6 +262,6 @@ describe('getRateLimitConfig', () => {
       expect(RATE_LIMITS[fn].windowMs).toBe(60000);
     });
 
-    expect(Object.keys(RATE_LIMITS).length).toBe(46);
+    expect(Object.keys(RATE_LIMITS).length).toBe(49);
   });
 });
