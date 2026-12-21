@@ -28,12 +28,17 @@
  *   RN-8.3-I), así que guardar lee antes lo que ya existe. Las pendientes se
  *   consultan por `status` y las resueltas por `decision.state`, con índices
  *   simples. Desconectar borra filas y decisiones (RN-8.3-L).
+ * - HU 8.3.3: una anulación aplicada toca dos operaciones; si una relectura
+ *   cambia una, la otra se deshace al final de la lectura (DT-3). La original
+ *   que estaba lista lleva la decisión oculta y no sale en Resueltas (DT-2).
+ *   Las anuladas se cuentan aparte en el resumen (DT-6).
  *
  * @module services/ibkr/ibkrReadsRepository
  * @see platform-docs/stories/8.2.1-leer-ultimo-ano-ibkr/refinamiento.md (T5)
  * @see platform-docs/stories/8.2.2-operaciones-no-utilizables-ibkr/refinamiento.md (T3)
  * @see platform-docs/stories/8.2.3-historico-completo-ibkr/refinamiento.md (T6)
  * @see platform-docs/stories/8.3.1-ver-descartar-pendientes/refinamiento.md (T2)
+ * @see platform-docs/stories/8.3.3-aplicar-anulacion-ibkr/refinamiento.md (T4)
  */
 
 const admin = require('../firebaseAdmin');
@@ -106,6 +111,11 @@ function claveDeOrden(operacion) {
  * IBKR no cambió la operación, y se deshace o se reemplaza si la cambió
  * (RN-8.3-I).
  *
+ * HU 8.3.3: si la relectura deshizo una anulación aplicada porque IBKR cambió
+ * una de las dos operaciones, la otra se deshace en una pasada final (DT-3):
+ * puede venir en otro lote, sin cambios, o no venir en esta lectura. Va antes
+ * de que el *worker* recuente las pendientes.
+ *
  * @param {string} connectionId
  * @param {object[]} operaciones - En el formato único (`leerOperaciones`), ya clasificadas.
  * @param {string} ahora - ISO de la lectura.
@@ -113,6 +123,7 @@ function claveDeOrden(operacion) {
  */
 async function guardarOperaciones(connectionId, operaciones, ahora) {
   const coleccion = refOperaciones(connectionId);
+  const parejasDeshechas = [];
   for (let inicio = 0; inicio < operaciones.length; inicio += TAMANO_LOTE) {
     const lote = operaciones.slice(inicio, inicio + TAMANO_LOTE);
     const refs = lote.map((operacion) => coleccion.doc(idDeOperacion(operacion.tradeId)));
@@ -120,15 +131,65 @@ async function guardarOperaciones(connectionId, operaciones, ahora) {
     const batch = db().batch();
     lote.forEach((operacion, i) => {
       const existente = existentes[i] && existentes[i].exists ? existentes[i].data() : null;
-      batch.set(refs[i], {
-        ...bandeja.fusionarRelectura(existente, operacion, ahora),
-        sortKey: claveDeOrden(operacion),
-        lastReadAt: ahora,
-      });
+      const guardada = bandeja.fusionarRelectura(existente, operacion, ahora);
+      const pareja = bandeja.anulacionDeshechaPorIbkr(existente, guardada);
+      if (pareja) parejasDeshechas.push(pareja);
+      batch.set(refs[i], { ...guardada, sortKey: claveDeOrden(operacion), lastReadAt: ahora });
     });
     await batch.commit();
   }
+  await deshacerParejas(connectionId, parejasDeshechas, ahora);
   return operaciones.length;
+}
+
+/**
+ * HU 8.3.3 — Deshace la anulación aplicada en la otra operación de cada pareja
+ * que la relectura rompió, si sigue teniendo esa misma decisión vigente (si las
+ * dos cambiaron, ya se deshizo al releerla).
+ *
+ * @param {string} connectionId
+ * @param {Array<{tradeId: string, decisionId: string}>} parejas
+ * @param {string} ahora
+ * @returns {Promise<void>}
+ */
+async function deshacerParejas(connectionId, parejas, ahora) {
+  const coleccion = refOperaciones(connectionId);
+  for (let inicio = 0; inicio < parejas.length; inicio += TAMANO_LOTE) {
+    const lote = parejas.slice(inicio, inicio + TAMANO_LOTE);
+    const refs = lote.map((pareja) => coleccion.doc(idDeOperacion(pareja.tradeId)));
+    const snaps = await db().getAll(...refs);
+    const batch = db().batch();
+    let escrituras = 0;
+    lote.forEach((pareja, i) => {
+      const otra = snaps[i] && snaps[i].exists ? snaps[i].data() : null;
+      if (!otra || !bandeja.esAnulacionVigente(otra.decision) || otra.decision.id !== pareja.decisionId) return;
+      batch.set(refs[i], bandeja.deshacerAnulacionPorIbkr(otra, ahora));
+      escrituras += 1;
+    });
+    if (escrituras > 0) await batch.commit();
+  }
+}
+
+/**
+ * HU 8.3.3 — Las operaciones leídas de una conexión con esos `Trade ID`, por
+ * `Trade ID`. Las que no existen no salen.
+ *
+ * @param {string} connectionId
+ * @param {string[]} tradeIds
+ * @returns {Promise<Map<string, object>>}
+ */
+async function operacionesPorTradeId(connectionId, tradeIds) {
+  const unicos = [...new Set(tradeIds.map(String))];
+  const porTradeId = new Map();
+  const coleccion = refOperaciones(connectionId);
+  for (let inicio = 0; inicio < unicos.length; inicio += TAMANO_LOTE) {
+    const lote = unicos.slice(inicio, inicio + TAMANO_LOTE);
+    const snaps = await db().getAll(...lote.map((tradeId) => coleccion.doc(idDeOperacion(tradeId))));
+    snaps.forEach((snap, i) => {
+      if (snap && snap.exists) porTradeId.set(lote[i], snap.data());
+    });
+  }
+  return porTradeId;
 }
 
 /**
@@ -216,26 +277,31 @@ async function contarConEstado(connectionId, cuentas, estado) {
  * «Lista» es el total menos las demás: así cuentan como lista las
  * operaciones leídas antes de la HU 8.2.2, que no tienen estado guardado
  * hasta releer (DT-1). HU 8.3.1 (DT-2): las descartadas se cuentan aparte para
- * no inflar «Listas».
+ * no inflar «Listas»; HU 8.3.3 (DT-6), las anuladas también.
  *
  * @param {string} connectionId
  * @param {string[]} cuentas - Cuentas de IBKR asignadas ahora.
- * @returns {Promise<{total: number, lista: number, requiereRevision: number, noCompatible: number, descartada: number}>}
+ * @returns {Promise<{total: number, lista: number, requiereRevision: number, noCompatible: number,
+ *   descartada: number, anulada: number}>}
  */
 async function resumenDeOperaciones(connectionId, cuentas) {
-  if (cuentas.length === 0) return { total: 0, lista: 0, requiereRevision: 0, noCompatible: 0, descartada: 0 };
-  const [total, requiereRevision, noCompatible, descartada] = await Promise.all([
+  if (cuentas.length === 0) {
+    return { total: 0, lista: 0, requiereRevision: 0, noCompatible: 0, descartada: 0, anulada: 0 };
+  }
+  const [total, requiereRevision, noCompatible, descartada, anulada] = await Promise.all([
     contarOperaciones(connectionId, cuentas),
     contarConEstado(connectionId, cuentas, ESTADOS.requiereRevision),
     contarConEstado(connectionId, cuentas, ESTADOS.noCompatible),
     contarConEstado(connectionId, cuentas, ESTADOS.descartada),
+    contarConEstado(connectionId, cuentas, ESTADOS.anulada),
   ]);
   return {
     total,
-    lista: total - requiereRevision - noCompatible - descartada,
+    lista: total - requiereRevision - noCompatible - descartada - anulada,
     requiereRevision,
     noCompatible,
     descartada,
+    anulada,
   };
 }
 
@@ -257,7 +323,7 @@ async function pendientesPorCuenta(connectionId) {
  * Las filas de la bandeja de una conexión: las pendientes y las resueltas,
  * las más recientes primero (HU 8.3.1). Sin `orderBy` en la consulta, para no
  * necesitar índices compuestos: se ordena en memoria, con un tope por pestaña
- * (DT-4).
+ * (DT-4). HU 8.3.3: las decisiones ocultas no salen en Resueltas (DT-2).
  *
  * @param {string} connectionId
  * @returns {Promise<{pendientes: object[], resueltas: object[], recortada: boolean}>}
@@ -282,6 +348,7 @@ async function filasDeLaBandeja(connectionId) {
     .slice(0, TOPE_FILAS_BANDEJA);
   const fechaDeDecision = (operacion) => operacion.decision.replacedAt || operacion.decision.decidedAt || '';
   const resueltas = resueltasSnap.docs.map((doc) => doc.data())
+    .filter((operacion) => !operacion.decision.hidden)
     .sort((a, b) => String(fechaDeDecision(b)).localeCompare(String(fechaDeDecision(a))))
     .slice(0, TOPE_FILAS_BANDEJA);
   return { pendientes, resueltas, recortada };
@@ -307,6 +374,7 @@ module.exports = {
   idDeOperacion,
   claveDeOrden,
   guardarOperaciones,
+  operacionesPorTradeId,
   paginaDeOperaciones,
   contarOperaciones,
   resumenDeOperaciones,

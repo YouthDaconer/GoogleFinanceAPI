@@ -649,11 +649,15 @@ describe('HU 8.1 — validaciones pendientes', () => {
 });
 
 describe('HU 8.1 — router ibkrOperations', () => {
-  it('expone las cuatro acciones de la HU 8.1, las dos de la HU 8.2.1, las tres de la bandeja (HU 8.3.1) y la de la HU 8.3.2', () => {
+  it('expone las cuatro acciones de la HU 8.1, las dos de la HU 8.2.1, las tres de la bandeja (HU 8.3.1), la de la HU 8.3.2 y la de la HU 8.3.3', () => {
     expect(VALID_ACTIONS).toEqual([
       'validateConnection', 'saveConnection', 'updateAssignments', 'disconnect', 'startRead', 'listReadTrades',
-      'listInbox', 'discardTrade', 'undoDecision', 'indicateCommission',
+      'listInbox', 'discardTrade', 'undoDecision', 'indicateCommission', 'applyAnnulment',
     ]);
+  });
+
+  it('HU 8.3.3: aplicar una anulación admite 30 por minuto (DT-7)', () => {
+    expect(RATE_LIMITS[RATE_LIMIT_KEYS.applyAnnulment].limit).toBe(30);
   });
 
   it('HU 8.3.2: indicar la comisión admite 30 por minuto (DT-7)', () => {

@@ -27,12 +27,26 @@
  *   visible y se puede Cambiar (RN-8.3.2-A, DT-3, DT-6).
  * - Cualquier cambio de IBKR quita la comisión indicada (RN-8.3-I, DT-4).
  *
+ * HU 8.3.3 — Aplicar una anulación sobre su operación original:
+ * - Es la primera acción que toca **dos** operaciones: cada una guarda una
+ *   decisión con el mismo `id` y en `annulment` su papel y el `Trade ID` de la
+ *   otra (DT-1). Las dos quedan `anulada`, sin motivos ni comisión indicada
+ *   (RN-8.3-E, RN-8.3.3-A); lo anterior, incluida la decisión que tuviera la
+ *   original, va en `previous` (Escenario 7).
+ * - La original que estaba `lista` lleva la decisión oculta (`hidden`): no se ve
+ *   en Resueltas, pero sirve para deshacer y releer (DT-2).
+ * - Deshacer devuelve cada operación a su `previous`, decisión incluida
+ *   (RN-8.3.3-B). Si IBKR cambia cualquiera de las dos, la anulación se deshace
+ *   en las dos: la que cambió toma el estado de sus datos nuevos y la otra
+ *   vuelve a como estaba (DT-3).
+ *
  * Son funciones puras: las usan el *worker* al guardar y las acciones de la
  * callable. Ninguna toca transacciones, activos ni saldos (RN-8.3-H).
  *
  * @module services/ibkr/ibkrInboxRules
  * @see platform-docs/stories/8.3.1-ver-descartar-pendientes/refinamiento.md (T1)
  * @see platform-docs/stories/8.3.2-indicar-comision-divisa/refinamiento.md (T1)
+ * @see platform-docs/stories/8.3.3-aplicar-anulacion-ibkr/refinamiento.md (T2)
  */
 
 const crypto = require('crypto');
@@ -45,8 +59,15 @@ const CAMPOS_DE_IBKR = Object.freeze([
   'commissionCurrency', 'originalTradeId',
 ]);
 
-/** Acciones de la bandeja. La 8.3.3 suma la suya. */
-const ACCIONES = Object.freeze({ descartar: 'descartar', indicarComision: 'indicarComision' });
+/** Acciones de la bandeja. */
+const ACCIONES = Object.freeze({
+  descartar: 'descartar',
+  indicarComision: 'indicarComision',
+  aplicarAnulacion: 'aplicarAnulacion',
+});
+
+/** HU 8.3.3: el papel de cada operación en una anulación aplicada (DT-1). */
+const ROLES_DE_ANULACION = Object.freeze({ anulacion: 'anulacion', original: 'original' });
 
 /** Estados de una decisión. */
 const ESTADOS_DE_DECISION = Object.freeze({
@@ -93,6 +114,29 @@ function esVigente(decision) {
 }
 
 /**
+ * HU 8.3.3: ¿es una anulación aplicada que sigue rigiendo?
+ *
+ * @param {object|null|undefined} decision
+ * @returns {boolean}
+ */
+function esAnulacionVigente(decision) {
+  return esVigente(decision) && decision.action === ACCIONES.aplicarAnulacion;
+}
+
+/**
+ * HU 8.3.3: el `Trade ID` de la operación que anula una operación, según su
+ * motivo `anula`, o `null` si no tiene ese motivo (ya no está pendiente o no
+ * anula nada).
+ *
+ * @param {object} operacion
+ * @returns {string|null}
+ */
+function originalQueAnula(operacion) {
+  const motivo = clasificacionDe(operacion).reasons.find((razon) => razon.code === MOTIVOS.anula);
+  return motivo ? String(motivo.tradeId) : null;
+}
+
+/**
  * Lo que se guarda al releer una operación (RN-8.3-I).
  *
  * - Con los mismos datos y algo decidido (decisión vigente o comisión
@@ -110,6 +154,10 @@ function esVigente(decision) {
  * Con datos distintos la comisión indicada se quita siempre: era para la
  * operación anterior (HU 8.3.2, DT-4).
  *
+ * HU 8.3.3: con una anulación aplicada y datos distintos, la anulación se
+ * deshace (`deshacerAnulacionPorIbkr`, DT-3); la otra operación de la pareja la
+ * deshace `guardarOperaciones` al terminar (`anulacionDeshechaPorIbkr`).
+ *
  * @param {object|null} existente - El documento guardado, o `null` si es nueva.
  * @param {object} nueva - La operación leída, ya clasificada (`status`, `reasons`).
  * @param {string} ahora - ISO de la lectura.
@@ -125,6 +173,8 @@ function fusionarRelectura(existente, nueva, ahora) {
   const indicada = existente.indicatedCommission || null;
   // DT-8: las operaciones leídas antes de esta HU no tienen huella guardada.
   const mismosDatos = (existente.dataHash || huellaDeOperacion(existente)) === dataHash;
+
+  if (!mismosDatos && esAnulacionVigente(decision)) return deshacerAnulacionPorIbkr(existente, ahora, nueva);
 
   if (mismosDatos && (esVigente(decision) || indicada)) {
     const { status, reasons } = clasificacionDe(existente);
@@ -278,6 +328,10 @@ function indicarComision(operacion, { amount, uid, ahora, id }) {
  * comisión indicada (Escenario 3). Descartar no los guarda porque no los toca:
  * deshacerlo devuelve la fila con la comisión indicada (Escenario 5, DT-3).
  *
+ * HU 8.3.3: deshacer una anulación aplicada se hace en cada operación de la
+ * pareja (las dos tienen la decisión con el mismo `id`, DT-1); la original
+ * recupera la decisión que tenía antes (Escenario 7, RN-8.3.3-B).
+ *
  * @param {object} operacion - El documento guardado.
  * @param {{uid: string, ahora: string, decisionId: string}} params
  * @returns {{cambio: boolean, documento?: object}}
@@ -286,19 +340,157 @@ function deshacer(operacion, { uid, ahora, decisionId }) {
   const decision = operacion.decision || null;
   if (!esVigente(decision) || decision.id !== decisionId) return { cambio: false };
 
+  return {
+    cambio: true,
+    documento: estadoAnterior(operacion, { state: ESTADOS_DE_DECISION.deshecha, undoneAt: ahora, undoneBy: uid }),
+  };
+}
+
+/**
+ * Los campos de una operación tal como estaba antes de su decisión vigente:
+ * estado, nota, motivos, comisión indicada y, si la guardó (HU 8.3.3), la
+ * decisión anterior. La decisión que termina pasa a la traza con `traza`.
+ *
+ * @param {object} operacion - Con una decisión vigente.
+ * @param {object} traza - Cómo terminó: `state` y cuándo (y quién).
+ * @returns {object}
+ */
+function estadoAnterior(operacion, traza) {
+  const decision = operacion.decision;
   const previo = decision.previous || {};
   const documento = {
     status: previo.status || ESTADOS.requiereRevision,
     reviewNote: previo.reviewNote || null,
-    decision: null,
-    decisionLog: [
-      ...(operacion.decisionLog || []),
-      { ...decision, state: ESTADOS_DE_DECISION.deshecha, undoneAt: ahora, undoneBy: uid },
-    ],
+    decision: previo.decision || null,
+    decisionLog: [...(operacion.decisionLog || []), { ...decision, ...traza }],
   };
   if (Array.isArray(previo.reasons)) documento.reasons = previo.reasons;
   if (previo.indicatedCommission !== undefined) documento.indicatedCommission = previo.indicatedCommission;
-  return { cambio: true, documento };
+  return documento;
+}
+
+/**
+ * Los campos de una operación al quedar anulada (RN-8.3-E, RN-8.3.3-A): sin
+ * motivos ni comisión indicada, con la decisión de la pareja y lo anterior en
+ * `previous`. Una decisión vigente (descartada, comisión indicada) se guarda
+ * ahí para devolverla al deshacer (Escenario 7); una «reemplazada por IBKR»
+ * pasa a la traza, como al descartar.
+ *
+ * @param {object} operacion
+ * @param {{decision: object, role: string, pairTradeId: string}} params
+ * @returns {object}
+ */
+function anular(operacion, { decision, role, pairTradeId }) {
+  const { status, reasons } = clasificacionDe(operacion);
+  const anterior = operacion.decision || null;
+  const vigente = esVigente(anterior) ? anterior : null;
+  const decisionLog = anterior && !vigente
+    ? [...(operacion.decisionLog || []), anterior]
+    : (operacion.decisionLog || []);
+  // DT-2: la original que estaba lista no tiene nada que mostrar en Resueltas.
+  const oculta = role === ROLES_DE_ANULACION.original && status !== ESTADOS.requiereRevision && !vigente;
+  return {
+    status: ESTADOS.anulada,
+    reasons: [],
+    indicatedCommission: null,
+    dataHash: operacion.dataHash || huellaDeOperacion(operacion),
+    reviewNote: null,
+    decision: {
+      ...decision,
+      annulment: { role, pairTradeId },
+      ...(oculta ? { hidden: true } : {}),
+      previous: {
+        status,
+        reviewNote: operacion.reviewNote || null,
+        reasons,
+        indicatedCommission: operacion.indicatedCommission || null,
+        decision: vigente,
+      },
+    },
+    decisionLog,
+  };
+}
+
+/**
+ * HU 8.3.3 — Aplica una anulación sobre su operación original (RN-8.3-E).
+ *
+ * Solo si la anulación está pendiente con el motivo `anula` de esa original y
+ * la original no está ya anulada; si no, no cambia nada (DT-6 de la 8.3.1). Que
+ * la original exista y esté en una cuenta asignada lo comprueba la acción
+ * (DT-4, DT-5).
+ *
+ * @param {object} anulacion - El documento guardado de la anulación.
+ * @param {object|null} original - El de la original, o `null` si no está.
+ * @param {{uid: string, ahora: string, id: string}} params - `id` de la decisión nueva.
+ * @returns {{cambio: boolean, documento?: object, documentoPareja?: object}}
+ *   `documento`: la anulación; `documentoPareja`: la original.
+ */
+function aplicarAnulacion(anulacion, original, { uid, ahora, id }) {
+  if (!original || clasificacionDe(anulacion).status !== ESTADOS.requiereRevision) return { cambio: false };
+  if (originalQueAnula(anulacion) !== String(original.tradeId)) return { cambio: false };
+  if (clasificacionDe(original).status === ESTADOS.anulada) return { cambio: false };
+
+  const decision = {
+    id,
+    action: ACCIONES.aplicarAnulacion,
+    state: ESTADOS_DE_DECISION.vigente,
+    decidedAt: ahora,
+    decidedBy: uid,
+  };
+  return {
+    cambio: true,
+    documento: anular(anulacion, {
+      decision, role: ROLES_DE_ANULACION.anulacion, pairTradeId: String(original.tradeId),
+    }),
+    documentoPareja: anular(original, {
+      decision, role: ROLES_DE_ANULACION.original, pairTradeId: String(anulacion.tradeId),
+    }),
+  };
+}
+
+/**
+ * HU 8.3.3 — Deshace por un cambio de IBKR la anulación aplicada de una
+ * operación (RN-8.3.3-B, DT-3).
+ *
+ * - Con `nueva` (esta operación cambió): toma el estado de sus datos nuevos,
+ *   aplicando RN-8.3-I a la decisión que tenía antes de la anulación.
+ * - Sin `nueva` (cambió la otra de la pareja): vuelve a como estaba.
+ *
+ * La anulación que queda pendiente lleva «IBKR cambió esta operación», también
+ * si la que cambió fue la original (QA-05 b).
+ *
+ * @param {object} operacion - El documento guardado, con la anulación vigente.
+ * @param {string} ahora - ISO de la lectura.
+ * @param {object|null} [nueva] - La operación leída, ya clasificada.
+ * @returns {object} El documento a guardar.
+ */
+function deshacerAnulacionPorIbkr(operacion, ahora, nueva = null) {
+  const { annulment } = operacion.decision;
+  const antes = {
+    ...operacion,
+    ...estadoAnterior(operacion, { state: ESTADOS_DE_DECISION.deshechaPorIbkr, endedAt: ahora }),
+  };
+  const documento = nueva ? fusionarRelectura(antes, nueva, ahora) : antes;
+  const esLaAnulacion = Boolean(annulment) && annulment.role === ROLES_DE_ANULACION.anulacion;
+  if (esLaAnulacion && documento.status === ESTADOS.requiereRevision) {
+    return { ...documento, reviewNote: NOTAS.ibkrCambio };
+  }
+  return documento;
+}
+
+/**
+ * HU 8.3.3 — Si una relectura deshizo la anulación aplicada de una operación,
+ * la otra de la pareja que hay que deshacer también (DT-3).
+ *
+ * @param {object|null} existente - El documento antes de releer.
+ * @param {object} guardada - El documento releído.
+ * @returns {{tradeId: string, decisionId: string}|null}
+ */
+function anulacionDeshechaPorIbkr(existente, guardada) {
+  const decision = existente ? existente.decision : null;
+  if (!esAnulacionVigente(decision) || !decision.annulment) return null;
+  const sigue = esVigente(guardada.decision) && guardada.decision.id === decision.id;
+  return sigue ? null : { tradeId: decision.annulment.pairTradeId, decisionId: decision.id };
 }
 
 /**
@@ -345,15 +537,45 @@ function pendientesPorCuenta(operaciones) {
 }
 
 /**
+ * La operación resumida que ve el navegador.
+ *
+ * @param {object} operacion
+ * @returns {object}
+ */
+function resumenDeOperacion(operacion) {
+  return {
+    tradeId: operacion.tradeId,
+    symbol: operacion.symbol ?? null,
+    listingExchange: operacion.listingExchange ?? null,
+    tradeDate: operacion.tradeDate,
+    tradeTime: operacion.tradeTime ?? null,
+    side: operacion.side ?? null,
+    quantity: operacion.quantity ?? null,
+    price: operacion.price ?? null,
+    currency: operacion.currency ?? null,
+    commission: operacion.commission ?? null,
+    commissionCurrency: operacion.commissionCurrency ?? null,
+    originalTradeId: operacion.originalTradeId ?? null,
+  };
+}
+
+/**
  * La fila que ve el navegador: origen, cuentas, la operación, sus motivos, la
  * comisión indicada (HU 8.3.2) y su decisión (RN-8.3-B). Sin la traza ni quién
  * decidió: es el propio usuario.
  *
+ * HU 8.3.3: `original` es la operación que anula una fila pendiente con el
+ * motivo `anula`, si está entre lo leído y en una cuenta asignada (`null` si
+ * no, Escenario 2); y `decision.annulment` dice con quién se anuló.
+ *
  * @param {object} operacion
- * @param {{connectionId: string, tokenLast4: string|null, portfolioAccountId: string|null}} contexto
+ * @param {{connectionId: string, tokenLast4: string|null, portfolioAccountId: string|null,
+ *   original?: object|null}} contexto
  * @returns {object}
  */
-function filaDeLaBandeja(operacion, { connectionId, tokenLast4, portfolioAccountId }) {
+function filaDeLaBandeja(operacion, {
+  connectionId, tokenLast4, portfolioAccountId, original = null,
+}) {
   const { status, reasons } = clasificacionDe(operacion);
   const decision = operacion.decision || null;
   return {
@@ -361,20 +583,8 @@ function filaDeLaBandeja(operacion, { connectionId, tokenLast4, portfolioAccount
     origin: { channel: CANAL_IBKR, connectionId, tokenLast4: tokenLast4 || null },
     accountId: operacion.accountId,
     portfolioAccountId: portfolioAccountId || null,
-    trade: {
-      tradeId: operacion.tradeId,
-      symbol: operacion.symbol ?? null,
-      listingExchange: operacion.listingExchange ?? null,
-      tradeDate: operacion.tradeDate,
-      tradeTime: operacion.tradeTime ?? null,
-      side: operacion.side ?? null,
-      quantity: operacion.quantity ?? null,
-      price: operacion.price ?? null,
-      currency: operacion.currency ?? null,
-      commission: operacion.commission ?? null,
-      commissionCurrency: operacion.commissionCurrency ?? null,
-      originalTradeId: operacion.originalTradeId ?? null,
-    },
+    trade: resumenDeOperacion(operacion),
+    original: original ? resumenDeOperacion(original) : null,
     status,
     reasons,
     reviewNote: operacion.reviewNote || null,
@@ -389,6 +599,9 @@ function filaDeLaBandeja(operacion, { connectionId, tokenLast4, portfolioAccount
         state: decision.state,
         decidedAt: decision.decidedAt,
         replacedAt: decision.replacedAt || null,
+        annulment: decision.annulment
+          ? { role: decision.annulment.role, pairTradeId: decision.annulment.pairTradeId }
+          : null,
       }
       : null,
   };
@@ -397,15 +610,21 @@ function filaDeLaBandeja(operacion, { connectionId, tokenLast4, portfolioAccount
 module.exports = {
   CAMPOS_DE_IBKR,
   ACCIONES,
+  ROLES_DE_ANULACION,
   ESTADOS_DE_DECISION,
   DECISIONES_RESUELTAS,
   NOTAS,
   CANAL_IBKR,
   huellaDeOperacion,
+  esAnulacionVigente,
+  originalQueAnula,
   fusionarRelectura,
   descartar,
   indicarComision,
+  aplicarAnulacion,
   deshacer,
+  deshacerAnulacionPorIbkr,
+  anulacionDeshechaPorIbkr,
   cambioDePendientes,
   ajustarPendientes,
   pendientesPorCuenta,

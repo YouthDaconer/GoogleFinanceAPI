@@ -1054,6 +1054,6 @@ describe('la bandeja al releer — HU 8.3.1 Escenario 4, RN-8.3-I (QA-05, QA-10)
 
     const { lectura } = await leer();
 
-    expect(lectura.summary).toEqual({ total: 7, lista: 4, requiereRevision: 1, noCompatible: 1, descartada: 1 });
+    expect(lectura.summary).toEqual({ total: 7, lista: 4, requiereRevision: 1, noCompatible: 1, descartada: 1, anulada: 0 });
   });
 });

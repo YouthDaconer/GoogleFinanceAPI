@@ -58,6 +58,8 @@ const RATE_LIMITS = {
   ibkrUndoDecision: { limit: 30, windowMs: 60000 },
   // HU 8.3.2: indicar la comisión también es un clic de una persona (DT-7).
   ibkrIndicateCommission: { limit: 30, windowMs: 60000 },
+  // HU 8.3.3: aplicar una anulación, igual (DT-7).
+  ibkrApplyAnnulment: { limit: 30, windowMs: 60000 },
 
   // ═══════════════════════════════════════════════════════════════
   // 🟡 Operaciones de Lectura

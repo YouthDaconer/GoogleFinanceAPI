@@ -13,13 +13,14 @@
  *
  * HU 8.3.1 suma la Bandeja de operaciones: `listInbox`, `discardTrade` y
  * `undoDecision` (`services/handlers/ibkrInboxHandlers.js`). HU 8.3.2 suma
- * `indicateCommission`.
+ * `indicateCommission` y HU 8.3.3 `applyAnnulment`.
  *
  * @module services/unified/ibkrOperations
  * @see platform-docs/stories/8.1-conectar-cuenta-ibkr/refinamiento.md (T7)
  * @see platform-docs/stories/8.2.1-leer-ultimo-ano-ibkr/refinamiento.md (T8)
  * @see platform-docs/stories/8.3.1-ver-descartar-pendientes/refinamiento.md (T5)
  * @see platform-docs/stories/8.3.2-indicar-comision-divisa/refinamiento.md (T3)
+ * @see platform-docs/stories/8.3.3-aplicar-anulacion-ibkr/refinamiento.md (T5)
  */
 
 const { onCall, HttpsError } = require('firebase-functions/v2/https');
@@ -55,6 +56,7 @@ const ACTION_HANDLERS = {
   discardTrade: ibkrInboxHandlers.discardTrade,
   undoDecision: ibkrInboxHandlers.undoDecision,
   indicateCommission: ibkrInboxHandlers.indicateCommission,
+  applyAnnulment: ibkrInboxHandlers.applyAnnulment,
 };
 
 const VALID_ACTIONS = Object.keys(ACTION_HANDLERS);
@@ -75,6 +77,7 @@ const RATE_LIMIT_KEYS = {
   discardTrade: 'ibkrDiscardTrade',
   undoDecision: 'ibkrUndoDecision',
   indicateCommission: 'ibkrIndicateCommission',
+  applyAnnulment: 'ibkrApplyAnnulment',
 };
 
 const ibkrOperations = onCall(FUNCTION_CONFIG, async (request) => {

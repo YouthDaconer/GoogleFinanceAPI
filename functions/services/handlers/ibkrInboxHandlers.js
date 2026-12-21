@@ -9,6 +9,9 @@
  * - `undoDecision`: deshace una decisión vigente (RN-8.3-G).
  * - `indicateCommission` (HU 8.3.2): indica la comisión en la divisa de la
  *   operación cuando IBKR la cobró en otra (RN-8.3-D, RN-8.3.2-A).
+ * - `applyAnnulment` (HU 8.3.3): aplica una anulación sobre su operación
+ *   original; las dos quedan anuladas y se deshacen en pareja (RN-8.3-E,
+ *   RN-8.3.3-B).
  *
  * Las acciones exigen sesión (router), lista de autorizados, plan, que la
  * conexión sea del usuario y esté activa o por vencer, y que la cuenta de IBKR
@@ -19,6 +22,7 @@
  * @module services/handlers/ibkrInboxHandlers
  * @see platform-docs/stories/8.3.1-ver-descartar-pendientes/refinamiento.md (T4)
  * @see platform-docs/stories/8.3.2-indicar-comision-divisa/refinamiento.md (T2)
+ * @see platform-docs/stories/8.3.3-aplicar-anulacion-ibkr/refinamiento.md (T3)
  */
 
 const crypto = require('crypto');
@@ -73,14 +77,26 @@ async function listInbox(context) {
     if (recortada) {
       console.warn(`[ibkrInboxHandlers][listInbox] userId: ${uid}, connectionId: ${connectionId}, se alcanzó el tope de ${lecturasRepo.TOPE_FILAS_BANDEJA} filas por pestaña`);
     }
-    const aFila = (operacion) => bandeja.filaDeLaBandeja(operacion, {
+    // Las cuentas que dejaron de estar asignadas se ocultan (Escenario 11).
+    const pendientesVisibles = pendientes.filter((operacion) => asignadas.has(operacion.accountId));
+    // HU 8.3.3: la original de cada anulación pendiente, si está entre lo
+    // leído y en una cuenta asignada (Escenario 2, DT-4).
+    const originales = await lecturasRepo.operacionesPorTradeId(
+      connectionId,
+      pendientesVisibles.map(bandeja.originalQueAnula).filter(Boolean),
+    );
+    const originalDe = (operacion) => {
+      const original = originales.get(bandeja.originalQueAnula(operacion));
+      return original && asignadas.has(original.accountId) ? original : null;
+    };
+    const aFila = (operacion, original = null) => bandeja.filaDeLaBandeja(operacion, {
       connectionId,
       tokenLast4: conexion.tokenLast4 || null,
       portfolioAccountId: asignadas.get(operacion.accountId),
+      original,
     });
-    // Las cuentas que dejaron de estar asignadas se ocultan (Escenario 11).
-    pending.push(...pendientes.filter((operacion) => asignadas.has(operacion.accountId)).map(aFila));
-    resolved.push(...resueltas.filter((operacion) => asignadas.has(operacion.accountId)).map(aFila));
+    pending.push(...pendientesVisibles.map((operacion) => aFila(operacion, originalDe(operacion))));
+    resolved.push(...resueltas.filter((operacion) => asignadas.has(operacion.accountId)).map((operacion) => aFila(operacion)));
   }
 
   return { pending, resolved };
@@ -103,17 +119,25 @@ function idValido(valor, nombre, causa) {
  * Lee la operación y su lectura, aplica la decisión y ajusta el contador, en
  * una transacción: dos clics a la vez no pueden contar dos veces (QA-04).
  *
+ * HU 8.3.3: con `pareja`, lee también la otra operación de la pareja (todas
+ * las lecturas antes de las escrituras) y guarda las dos, con el contador de
+ * la cuenta de cada una.
+ *
  * @param {object} params
  * @param {string} params.uid
  * @param {string} params.connectionId
  * @param {string} params.tradeId
  * @param {Map<string, string>} params.asignadas
- * @param {(operacion: object, ahora: string) => {cambio: boolean, documento?: object}} params.decidir
- * @returns {Promise<{cambio: boolean, documento?: object}>}
+ * @param {(operacion: object) => string|null} [params.pareja] - El `Trade ID` de la otra, o `null`.
+ * @param {(operacion: object, ahora: string, otra: object|null) => {cambio: boolean,
+ *   documento?: object, documentoPareja?: object}} params.decidir
+ *   `otra`: la otra operación de la pareja, o `null` si no hay o no existe.
+ * @returns {Promise<{cambio: boolean, documento?: object, documentoPareja?: object}>}
  */
-async function aplicarDecision({ uid, connectionId, tradeId, asignadas, decidir }) {
+async function aplicarDecision({ uid, connectionId, tradeId, asignadas, pareja = null, decidir }) {
   const refLectura = lecturasRepo.refLectura(connectionId);
-  const refOperacion = lecturasRepo.refOperaciones(connectionId).doc(lecturasRepo.idDeOperacion(tradeId));
+  const refDe = (id) => lecturasRepo.refOperaciones(connectionId).doc(lecturasRepo.idDeOperacion(id));
+  const refOperacion = refDe(tradeId);
 
   return admin.firestore().runTransaction(async (tx) => {
     const [lecturaSnap, operacionSnap] = await Promise.all([tx.get(refLectura), tx.get(refOperacion)]);
@@ -132,19 +156,30 @@ async function aplicarDecision({ uid, connectionId, tradeId, asignadas, decidir 
       );
     }
 
-    const resultado = decidir(operacion, new Date().toISOString());
+    const idDeLaOtra = pareja ? pareja(operacion) : null;
+    const refOtra = idDeLaOtra && idDeLaOtra !== String(tradeId) ? refDe(idDeLaOtra) : null;
+    const otraSnap = refOtra ? await tx.get(refOtra) : null;
+    const otra = otraSnap && otraSnap.exists ? otraSnap.data() : null;
+
+    const resultado = decidir(operacion, new Date().toISOString(), otra);
     if (!resultado.cambio) return resultado;
 
-    const guardada = { ...operacion, ...resultado.documento };
-    tx.set(refOperacion, guardada);
     // Con el estado guardado, no el del cambio: un cambio sin `status` no
     // mueve el contador.
-    const cambio = bandeja.cambioDePendientes(operacion.status, guardada.status);
-    if (cambio !== 0) {
+    const escrituras = [[refOperacion, operacion, resultado.documento]];
+    if (otra && resultado.documentoPareja) escrituras.push([refOtra, otra, resultado.documentoPareja]);
+    let pendientes = lectura.pendingByAccount;
+    let cambioTotal = 0;
+    for (const [ref, antes, documento] of escrituras) {
+      const guardada = { ...antes, ...documento };
+      tx.set(ref, guardada);
+      const cambio = bandeja.cambioDePendientes(antes.status, guardada.status);
+      pendientes = bandeja.ajustarPendientes(pendientes, antes.accountId, cambio);
+      cambioTotal += Math.abs(cambio);
+    }
+    if (cambioTotal !== 0) {
       // Solo el contador: el resto de la lectura es del worker.
-      tx.update(refLectura, {
-        pendingByAccount: bandeja.ajustarPendientes(lectura.pendingByAccount, operacion.accountId, cambio),
-      });
+      tx.update(refLectura, { pendingByAccount: pendientes });
     }
     return resultado;
   });
@@ -183,6 +218,9 @@ async function discardTrade(context, payload) {
  * Deshace una decisión vigente (Escenario 3, RN-8.3-G). Con una decisión ya
  * deshecha, reemplazada u otra, no cambia nada (QA-04, DT-6).
  *
+ * HU 8.3.3: una anulación aplicada se deshace en las dos operaciones de la
+ * pareja, desde la fila de cualquiera de ellas (Escenario 5, RN-8.3.3-B).
+ *
  * @param {{auth: {uid: string}}} context
  * @param {{connectionId: string, tradeId: string, decisionId: string}} payload
  * @returns {Promise<{undone: boolean}>}
@@ -201,11 +239,69 @@ async function undoDecision(context, payload) {
     connectionId,
     tradeId,
     asignadas,
-    decidir: (operacion, ahora) => bandeja.deshacer(operacion, { uid, ahora, decisionId }),
+    pareja: (operacion) => {
+      const decision = operacion.decision;
+      return bandeja.esAnulacionVigente(decision) && decision.id === decisionId && decision.annulment
+        ? decision.annulment.pairTradeId
+        : null;
+    },
+    decidir: (operacion, ahora, otra) => {
+      const propio = bandeja.deshacer(operacion, { uid, ahora, decisionId });
+      if (!propio.cambio || !otra) return propio;
+      const deLaOtra = bandeja.deshacer(otra, { uid, ahora, decisionId });
+      return deLaOtra.cambio ? { ...propio, documentoPareja: deLaOtra.documento } : propio;
+    },
   });
 
-  console.log(`[ibkrInboxHandlers][undoDecision] userId: ${uid}, connectionId: ${connectionId}, tradeId: ${tradeId}, decisionId: ${decisionId}, deshecha: ${resultado.cambio}`);
+  console.log(`[ibkrInboxHandlers][undoDecision] userId: ${uid}, connectionId: ${connectionId}, tradeId: ${tradeId}, decisionId: ${decisionId}, deshecha: ${resultado.cambio}, en pareja: ${Boolean(resultado.documentoPareja)}`);
   return { undone: resultado.cambio };
+}
+
+/**
+ * HU 8.3.3 — Aplica una anulación sobre su operación original (Escenarios 1,
+ * 3, 4 y 7; RN-8.3-E). La original tiene que estar entre lo leído de la misma
+ * conexión y en una cuenta asignada; si no, se rechaza con `originalNoLeida`
+ * (Escenario 2, DT-4, DT-5). Si la anulación ya no está pendiente o la
+ * original ya está anulada, no cambia nada (DT-6 de la 8.3.1).
+ *
+ * @param {{auth: {uid: string}}} context
+ * @param {{connectionId: string, tradeId: string}} payload - `tradeId`: la anulación.
+ * @returns {Promise<{applied: boolean, decisionId: string|null}>}
+ */
+async function applyAnnulment(context, payload) {
+  const uid = context.auth.uid;
+  const { connectionId, tradeId } = payload || {};
+
+  await comprobarAcceso(uid);
+  const { asignadas } = await conexionUtilizable(uid, connectionId);
+  idValido(tradeId, 'La operación', 'operacionRequerida');
+
+  const id = crypto.randomUUID();
+  let originalTradeId = null;
+  const resultado = await aplicarDecision({
+    uid,
+    connectionId,
+    tradeId,
+    asignadas,
+    pareja: (anulacion) => {
+      originalTradeId = bandeja.originalQueAnula(anulacion);
+      return originalTradeId;
+    },
+    decidir: (anulacion, ahora, original) => {
+      if (!originalTradeId) return { cambio: false };
+      if (!original || !asignadas.has(original.accountId)) {
+        throw new HttpsError(
+          'failed-precondition',
+          'La operación original no está entre lo leído',
+          { causa: 'originalNoLeida' },
+        );
+      }
+      return bandeja.aplicarAnulacion(anulacion, original, { uid, ahora, id });
+    },
+  });
+
+  console.log(`[ibkrInboxHandlers][applyAnnulment] userId: ${uid}, connectionId: ${connectionId}, tradeId: ${tradeId}, original: ${originalTradeId}, aplicada: ${resultado.cambio}`);
+  return { applied: resultado.cambio, decisionId: resultado.cambio ? id : null };
 }
 
 /**
@@ -269,4 +365,5 @@ module.exports = {
   discardTrade,
   undoDecision,
   indicateCommission,
+  applyAnnulment,
 };

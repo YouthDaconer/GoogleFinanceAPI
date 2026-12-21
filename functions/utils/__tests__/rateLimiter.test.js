@@ -254,6 +254,8 @@ describe('getRateLimitConfig', () => {
       'ibkrStartRead', 'ibkrListReadTrades',
       // HU 8.3.1: la Bandeja de operaciones
       'ibkrListInbox', 'ibkrDiscardTrade', 'ibkrUndoDecision', 'ibkrIndicateCommission',
+      // HU 8.3.3: aplicar una anulación
+      'ibkrApplyAnnulment',
     ];
 
     expectedFunctions.forEach(fn => {
@@ -262,6 +264,6 @@ describe('getRateLimitConfig', () => {
       expect(RATE_LIMITS[fn].windowMs).toBe(60000);
     });
 
-    expect(Object.keys(RATE_LIMITS).length).toBe(50);
+    expect(Object.keys(RATE_LIMITS).length).toBe(51);
   });
 });

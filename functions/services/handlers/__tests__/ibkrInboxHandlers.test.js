@@ -10,8 +10,12 @@
  * HU 8.3.2 — `indicateCommission`, su validación, deshacer y la relectura por
  * el mismo camino que el worker (`guardarOperaciones`).
  *
+ * HU 8.3.3 — `applyAnnulment`, deshacer en pareja y la relectura de una pareja
+ * anulada, con la lectura base y la R-3 (T12 a T17) de su `qa.md`.
+ *
  * @see platform-docs/stories/8.3.1-ver-descartar-pendientes/qa.md
  * @see platform-docs/stories/8.3.2-indicar-comision-divisa/qa.md
+ * @see platform-docs/stories/8.3.3-aplicar-anulacion-ibkr/qa.md
  */
 
 jest.mock('../../firebaseAdmin', () => ({
@@ -32,7 +36,7 @@ jest.mock('../../helpers/subscriptionValidator', () => ({
 const { DateTime } = require('luxon');
 const { store } = require('../../__tests__/support/firestoreEnMemoria');
 const {
-  listInbox, discardTrade, undoDecision, indicateCommission,
+  listInbox, discardTrade, undoDecision, indicateCommission, applyAnnulment,
 } = require('../ibkrInboxHandlers');
 const { disconnect } = require('../ibkrHandlers');
 const lecturasRepo = require('../../ibkr/ibkrReadsRepository');
@@ -593,6 +597,334 @@ describe('permisos — Escenario 6, RN-8.3-K (QA-06)', () => {
 
     await indicar(2.15);
     await indicar(0.98, T9);
+
+    expect([...store.docs.keys()].some((r) => r.startsWith('transactions/') || r.startsWith('assets/'))).toBe(false);
+    expect(JSON.stringify(['P1', 'P2', 'P3'].map((id) => doc(`portfolioAccounts/${id}`)))).toBe(antes);
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// HU 8.3.3 — Aplicar una anulación de IBKR sobre su operación original
+// ─────────────────────────────────────────────────────────────────────────────
+
+const T3 = '4419382711';
+const T7 = '4419382740';
+const T12 = '4419382960';
+const T13 = '4419382961';
+const T14 = '4419382970';
+const T15 = '4419382980';
+const T16 = '4419382981';
+const T17 = '4419382300';
+const RELECTURA = '2026-12-01T07:02:00.000Z';
+
+/** Lectura adicional R-3 (qa.md de la 8.3.3). */
+const LECTURA_R3 = [
+  operacion({ tradeId: T12, accountId: 'U7654321', tradeDate: '2026-11-19', symbol: 'VWRA', quantity: 5, price: 130.2, commission: 0.6, commissionCurrency: 'GBP' }),
+  operacion({ tradeId: T13, accountId: 'U7654321', tradeDate: '2026-11-20', symbol: 'VWRA', side: 'venta', quantity: 5, price: 130.2, commission: 0.6, originalTradeId: T12 }),
+  operacion({ tradeId: T14, accountId: 'U1234567', tradeDate: '2026-11-21', symbol: 'NVDA', side: 'venta', quantity: 1, price: 181.2, commission: 1, commissionCurrency: 'EUR', originalTradeId: T7 }),
+  operacion({ tradeId: T15, accountId: 'U7654321', tradeDate: '2026-11-22', symbol: 'CSPX', quantity: 2, price: 650.1, commission: 0.5, commissionCurrency: 'GBP' }),
+  operacion({ tradeId: T16, accountId: 'U7654321', tradeDate: '2026-11-23', symbol: 'CSPX', side: 'venta', quantity: 2, price: 650.1, commission: 0.5, commissionCurrency: 'GBP', originalTradeId: T15 }),
+  operacion({ tradeId: T17, accountId: 'U1234567', tradeDate: '2026-11-02', symbol: 'NVDA', quantity: 3, price: 175.4, originalTradeId: '4419370001' }),
+];
+
+const anular = (tradeId, uid = UID) => applyAnnulment(ctx(uid), { connectionId: C1, tradeId });
+const deshacerEn = (tradeId, decisionId) => undoDecision(ctx(), { connectionId: C1, tradeId, decisionId });
+const trade = (tradeId) => doc(`ibkrReads/${C1}/trades/${tradeId}`);
+const menu = () => Object.values(pendientesDe() || {}).reduce((total, n) => total + n, 0);
+const conR3 = () => leerConexion(UID, C1, [...LECTURA_C1, ...LECTURA_R3]);
+const filaDe = (filas, tradeId) => filas.find((fila) => fila.trade.tradeId === tradeId);
+
+/** Relee C1 como el worker, con los cambios de IBKR en la operación indicada. */
+async function releer(tradeId, cambios) {
+  const operaciones = LECTURA_C1.map((leida) => {
+    if (leida.tradeId !== tradeId) return leida;
+    const datos = { ...leida, ...cambios };
+    return { ...datos, ...clasificarOperacion(datos) };
+  });
+  await lecturasRepo.guardarOperaciones(C1, operaciones, RELECTURA);
+}
+
+describe('applyAnnulment — Escenario 1, RN-8.3-E, RN-8.3-C (QA-01)', () => {
+  it('T4 trae su original T3 resumida; T9 y T6 no traen original', async () => {
+    const { pending } = await listInbox(ctx());
+
+    expect(filaDe(pending, T4).original).toMatchObject({
+      tradeId: T3, tradeDate: '2026-11-03', symbol: 'MSFT', side: 'venta', quantity: 4, price: 421.05,
+      currency: 'USD', commission: 1, commissionCurrency: 'USD',
+    });
+    expect(filaDe(pending, T9).original).toBeNull();
+    expect(filaDe(pending, T6).original).toBeNull();
+  });
+
+  it('aplicar T4: T3 y T4 quedan anuladas, el menú baja a 2 y Resueltas muestra T4 «junto con» T3', async () => {
+    const { applied, decisionId } = await anular(T4);
+
+    expect(applied).toBe(true);
+    expect(trade(T4)).toMatchObject({ status: 'anulada', reasons: [], decision: { id: decisionId, action: 'aplicarAnulacion', state: 'vigente', decidedBy: UID } });
+    expect(trade(T3)).toMatchObject({ status: 'anulada', decision: { id: decisionId, hidden: true } });
+    expect(menu()).toBe(2);
+
+    const { pending, resolved } = await listInbox(ctx());
+    expect(ids(pending)).toEqual([T9, T6]);
+    expect(ids(resolved)).toEqual([T4]);
+    expect(resolved[0].decision).toMatchObject({ id: decisionId, annulment: { role: 'anulacion', pairTradeId: T3 } });
+  });
+
+  it('repetirla no tiene efecto ni cuenta dos veces (DT-6)', async () => {
+    await anular(T4);
+
+    expect(await anular(T4)).toEqual({ applied: false, decisionId: null });
+    expect(menu()).toBe(2);
+  });
+
+  it('la respuesta no lleva lo anterior, la traza ni si la decisión está oculta', async () => {
+    await anular(T4);
+
+    const respuesta = JSON.stringify(await listInbox(ctx()));
+
+    expect(respuesta).not.toContain('previous');
+    expect(respuesta).not.toContain('hidden');
+    expect(respuesta).not.toContain('decisionLog');
+  });
+});
+
+describe('sin la original entre lo leído — Escenario 2, RN-8.3-E, DT-4, DT-5 (QA-02)', () => {
+  beforeEach(conR3);
+
+  it('T17 y T9 no traen original; pedir la anulación de T17 se rechaza con originalNoLeida', async () => {
+    const { pending } = await listInbox(ctx());
+    expect(filaDe(pending, T17).original).toBeNull();
+    expect(filaDe(pending, T9).original).toBeNull();
+
+    const error = await rechazo(anular(T17));
+
+    expect(error.code).toBe('failed-precondition');
+    expect(error.details).toEqual({ causa: 'originalNoLeida' });
+    expect(trade(T17).status).toBe('requiereRevision');
+    expect(menu()).toBe(9);
+  });
+
+  it('al releer desde antes y traer 4419370001, T17 ya tiene su original y se puede aplicar', async () => {
+    const vieja = operacion({ tradeId: '4419370001', accountId: 'U1234567', tradeDate: '2026-10-30', symbol: 'NVDA', side: 'venta', quantity: 3, price: 175.4 });
+    await leerConexion(UID, C1, [vieja, ...LECTURA_C1, ...LECTURA_R3]);
+
+    expect(filaDe((await listInbox(ctx())).pending, T17).original).toMatchObject({ tradeId: '4419370001' });
+    expect((await anular(T17)).applied).toBe(true);
+  });
+
+  it('una original en una cuenta sin asignar cuenta como no leída (DT-4)', async () => {
+    const cruzada = operacion({ tradeId: '4419382990', accountId: 'U1234567', tradeDate: '2026-11-25', originalTradeId: T6 });
+    await leerConexion(UID, C1, [...LECTURA_C1, ...LECTURA_R3, cruzada]);
+    asignarC1([{ accountId: 'U1234567', portfolioAccountId: 'P1' }, { accountId: 'U7654321', portfolioAccountId: null }]);
+
+    expect(filaDe((await listInbox(ctx())).pending, '4419382990').original).toBeNull();
+    expect((await rechazo(anular('4419382990'))).details).toEqual({ causa: 'originalNoLeida' });
+  });
+});
+
+describe('salen todos los motivos de las dos — Escenarios 3 y 4, RN-8.3.3-A (QA-03)', () => {
+  beforeEach(conR3);
+
+  it('a) T13 sobre T12 pendiente: salen las dos (menú 7) y Resueltas muestra las dos con su pareja', async () => {
+    await anular(T13);
+
+    expect(menu()).toBe(7);
+    expect([trade(T12).reasons, trade(T13).reasons]).toEqual([[], []]);
+    const { resolved } = await listInbox(ctx());
+    expect(filaDe(resolved, T13).decision.annulment).toEqual({ role: 'anulacion', pairTradeId: T12 });
+    expect(filaDe(resolved, T12).decision.annulment).toEqual({ role: 'original', pairTradeId: T13 });
+  });
+
+  it('b) T14 (anula y comisión en EUR) sobre T7 lista: menú 8 y en Resueltas solo T14', async () => {
+    await anular(T14);
+
+    expect(menu()).toBe(8);
+    expect(trade(T14)).toMatchObject({ status: 'anulada', reasons: [] });
+    expect(trade(T7).status).toBe('anulada');
+    expect(ids((await listInbox(ctx())).resolved)).toEqual([T14]);
+  });
+
+  it('c) T16 (anula y comisión en GBP) sobre T15 pendiente: menú 7, sin pedir ninguna comisión', async () => {
+    await anular(T16);
+
+    expect(menu()).toBe(7);
+    expect(ids((await listInbox(ctx())).resolved).sort()).toEqual([T15, T16]);
+  });
+});
+
+describe('deshacer en pareja — Escenario 5, RN-8.3.3-B (QA-04)', () => {
+  it('a) desde T4: T4 vuelve con «anula», T3 a lista y el menú pasa de 2 a 3; repetirlo no hace nada', async () => {
+    const { decisionId } = await anular(T4);
+
+    expect(await deshacerEn(T4, decisionId)).toEqual({ undone: true });
+
+    expect(trade(T4)).toMatchObject({ status: 'requiereRevision', reasons: [{ code: 'anula', tradeId: T3 }], decision: null });
+    expect(trade(T3)).toMatchObject({ status: 'lista', decision: null });
+    expect(menu()).toBe(3);
+    expect((await listInbox(ctx())).resolved).toEqual([]);
+    expect(await deshacerEn(T4, decisionId)).toEqual({ undone: false });
+    expect(menu()).toBe(3);
+  });
+
+  it('b) T16 sobre T15: las dos vuelven con sus motivos y el menú pasa de 7 a 9', async () => {
+    await conR3();
+    const { decisionId } = await anular(T16);
+
+    await deshacerEn(T16, decisionId);
+
+    expect(trade(T15).reasons).toEqual([{ code: 'comisionEnOtraDivisa', currency: 'GBP' }]);
+    expect(trade(T16).reasons).toEqual([{ code: 'anula', tradeId: T15 }, { code: 'comisionEnOtraDivisa', currency: 'GBP' }]);
+    expect(menu()).toBe(9);
+  });
+
+  it('c) desde la original T12: las dos vuelven a Pendientes y salen de Resueltas (menú 7 → 9)', async () => {
+    await conR3();
+    const { decisionId } = await anular(T13);
+
+    expect(await deshacerEn(T12, decisionId)).toEqual({ undone: true });
+
+    const { pending, resolved } = await listInbox(ctx());
+    expect(ids(pending)).toEqual(expect.arrayContaining([T12, T13]));
+    expect(resolved).toEqual([]);
+    expect(menu()).toBe(9);
+    expect(await deshacerEn(T13, decisionId)).toEqual({ undone: false });
+  });
+});
+
+describe('IBKR cambia una de las dos — Escenario 6, RN-8.3-I, RN-8.3.3-B (QA-05)', () => {
+  beforeEach(async () => {
+    await anular(T4);
+  });
+
+  it('a) comisión de T4 1.10 USD: T3 lista; T4 pendiente con «IBKR cambió» (menú 3)', async () => {
+    await releer(T4, { commission: 1.1 });
+
+    expect(trade(T3)).toMatchObject({ status: 'lista', decision: null });
+    expect(trade(T4)).toMatchObject({ status: 'requiereRevision', reasons: [{ code: 'anula', tradeId: T3 }], reviewNote: 'ibkrCambio' });
+    expect(await lecturasRepo.pendientesPorCuenta(C1)).toEqual({ U1234567: 2, U7654321: 1 });
+    expect((await listInbox(ctx())).resolved).toEqual([]);
+  });
+
+  it('b) comisión de T3 1.00 GBP: T3 pide la comisión; T4 pendiente con «IBKR cambió» (menú 4)', async () => {
+    await releer(T3, { commissionCurrency: 'GBP' });
+
+    expect(trade(T3)).toMatchObject({ status: 'requiereRevision', reasons: [{ code: 'comisionEnOtraDivisa', currency: 'GBP' }], reviewNote: null });
+    expect(trade(T4)).toMatchObject({ status: 'requiereRevision', reviewNote: 'ibkrCambio' });
+    expect(await lecturasRepo.pendientesPorCuenta(C1)).toEqual({ U1234567: 3, U7654321: 1 });
+  });
+
+  it('c) comisión de T4 1.00 EUR: T4 vuelve con «anula», «comisión en EUR» e «IBKR cambió» (menú 3)', async () => {
+    await releer(T4, { commissionCurrency: 'EUR' });
+
+    expect(trade(T4).reasons).toEqual([{ code: 'anula', tradeId: T3 }, { code: 'comisionEnOtraDivisa', currency: 'EUR' }]);
+    expect(trade(T4).reviewNote).toBe('ibkrCambio');
+    expect(trade(T3).status).toBe('lista');
+    expect(await lecturasRepo.pendientesPorCuenta(C1)).toEqual({ U1234567: 2, U7654321: 1 });
+  });
+
+  it('d) los mismos datos: las dos siguen anuladas y T4 sigue en Resueltas (menú 2)', async () => {
+    await releer(T4, {});
+
+    expect([trade(T3).status, trade(T4).status]).toEqual(['anulada', 'anulada']);
+    expect(ids((await listInbox(ctx())).resolved)).toEqual([T4]);
+    expect(await lecturasRepo.pendientesPorCuenta(C1)).toEqual({ U1234567: 1, U7654321: 1 });
+  });
+
+  it('una lectura que solo trae T4 cambiada también deshace T3, que no vino', async () => {
+    const t4 = LECTURA_C1.find((leida) => leida.tradeId === T4);
+    await lecturasRepo.guardarOperaciones(C1, [{ ...t4, commission: 1.1 }], RELECTURA);
+
+    expect(trade(T3)).toMatchObject({ status: 'lista', decision: null });
+  });
+});
+
+describe('la original ya tenía una decisión — Escenario 7, RN-8.3-E, RN-8.3.3-B (QA-06)', () => {
+  beforeEach(conR3);
+
+  it('a) T12 descartada: pasa a «Anulada por» T13 y al deshacer vuelve descartada (menú 8 → 7 → 8)', async () => {
+    const descarte = await discardTrade(ctx(), { connectionId: C1, tradeId: T12 });
+    expect(menu()).toBe(8);
+
+    const { decisionId } = await anular(T13);
+    expect(menu()).toBe(7);
+    const { resolved } = await listInbox(ctx());
+    expect(filaDe(resolved, T12).decision).toMatchObject({ action: 'aplicarAnulacion', annulment: { role: 'original', pairTradeId: T13 } });
+
+    await deshacerEn(T13, decisionId);
+    expect(trade(T12)).toMatchObject({ status: 'descartada', decision: { id: descarte.decisionId, action: 'descartar', state: 'vigente' } });
+    expect(trade(T13).status).toBe('requiereRevision');
+    expect(menu()).toBe(8);
+    expect(ids((await listInbox(ctx())).resolved)).toEqual([T12]);
+  });
+
+  it('b) T12 lista con 0.75 USD indicada: al deshacer vuelve lista con 0.75 y su decisión en Resueltas', async () => {
+    const indicada = await indicar(0.75, T12);
+    expect(menu()).toBe(8);
+
+    const { decisionId } = await anular(T13);
+    expect(trade(T12).indicatedCommission).toBeNull();
+    expect(menu()).toBe(7);
+
+    await deshacerEn(T13, decisionId);
+    expect(trade(T12)).toMatchObject({
+      status: 'lista', indicatedCommission: { amount: 0.75, currency: 'USD' },
+      decision: { id: indicada.decisionId, action: 'indicarComision', state: 'vigente' },
+    });
+    expect(menu()).toBe(8);
+    const { resolved } = await listInbox(ctx());
+    expect(filaDe(resolved, T12).indicatedCommission).toEqual({ amount: 0.75, currency: 'USD' });
+  });
+});
+
+describe('las mismas condiciones que la bandeja — Escenario 8, RN-8.3-K, RN-8.3-H (QA-07)', () => {
+  const sigueIgual = () => {
+    expect(trade(T4).status).toBe('requiereRevision');
+    expect(trade(T3).status).toBe('lista');
+  };
+
+  it('«requiere renovar»: rechazada', async () => {
+    store.docs.clear();
+    await sembrar({ c1: { tokenRejectedAt: '2026-11-29T07:00:00.000Z' } });
+
+    const error = await rechazo(anular(T4));
+
+    expect(error.code).toBe('failed-precondition');
+    expect(error.details).toMatchObject({ causa: 'conexionNoUtilizable', estado: 'requiereRenovar' });
+    sigueIgual();
+  });
+
+  it('«en pausa por plan»: rechazada por plan', async () => {
+    mockPlanes[UID] = 'free';
+
+    expect((await rechazo(anular(T4))).code).toBe('permission-denied');
+    sigueIgual();
+  });
+
+  it('U-OTRO sobre T4 de U-PRO y U-NOAUT: rechazadas', async () => {
+    expect((await rechazo(anular(T4, 'u-otro'))).code).toBe('not-found');
+    store.docs.set('featureRollouts/brokerSync', { allowedUids: [UID] });
+    expect((await rechazo(anular(T4, 'u-noaut'))).details).toEqual({ causa: 'noAutorizado' });
+    sigueIgual();
+  });
+
+  it('«por vencer»: permitida', async () => {
+    store.docs.clear();
+    await sembrar({ c1: { expiresOn: DateTime.fromISO(hoyEnZona()).plus({ days: 5 }).toISODate() } });
+
+    expect((await anular(T4)).applied).toBe(true);
+  });
+
+  it('sin operación o con un id inválido se rechaza la entrada', async () => {
+    expect((await rechazo(applyAnnulment(ctx(), { connectionId: C1 }))).code).toBe('invalid-argument');
+    expect((await rechazo(anular('a/b'))).code).toBe('invalid-argument');
+    expect((await rechazo(anular('999'))).code).toBe('not-found');
+  });
+
+  it('aplicar y deshacer no tocan transacciones, activos ni cuentas de portafolio', async () => {
+    const antes = JSON.stringify(['P1', 'P2', 'P3'].map((id) => doc(`portfolioAccounts/${id}`)));
+
+    const { decisionId } = await anular(T4);
+    await deshacerEn(T3, decisionId);
 
     expect([...store.docs.keys()].some((r) => r.startsWith('transactions/') || r.startsWith('assets/'))).toBe(false);
     expect(JSON.stringify(['P1', 'P2', 'P3'].map((id) => doc(`portfolioAccounts/${id}`)))).toBe(antes);
