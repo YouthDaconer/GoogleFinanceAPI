@@ -1009,3 +1009,16 @@ exports.getSubscriptionInvoices = getSubscriptionInvoices;
 // PAY-PAYMENT-001: Payment Method Info
 const { getPaymentMethod } = require("./services/payment/paymentMethodService");
 exports.getPaymentMethod = getPaymentMethod;
+
+// Resumen de solo lectura para la app personal de finanzas del dueño. La clave está en FINANZAS_ACCESO.
+const resumenParaFinanzas = require('./services/resumenParaFinanzas');
+const finanzasAcceso = defineSecret('FINANZAS_ACCESO');
+exports.resumenParaFinanzas = onRequest(
+  { region: 'us-central1', maxInstances: 1, secrets: [finanzasAcceso], cors: false },
+  (pedido, respuesta) =>
+    resumenParaFinanzas.atender(pedido, respuesta, {
+      db: admin.firestore(),
+      acceso: finanzasAcceso.value(),
+      avisar: console.warn,
+    }),
+);
