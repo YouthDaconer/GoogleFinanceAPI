@@ -20,6 +20,11 @@
  * 5. Lee **todo** el informe antes de escribir nada (RN-8.2-D) y guarda las
  *    operaciones por `Trade ID`, sin duplicar (RN-8.2-G). Cada operación con su
  *    estado y sus motivos (HU 8.2.2, RN-8.2.2-B).
+ *    HU 8.4.1: antes de guardar resuelve el activo de Portastock de cada una
+ *    (`ibkrAssetResolver`) y la clasifica con él; después de guardar, si el
+ *    tramo sigue vigente, aprende por instrumento lo que resolvió la memoria
+ *    por símbolo. Si el servicio de cotizaciones no responde, el tramo no guarda
+ *    nada y termina con `cotizacionesNoDisponibles` (DT-4).
  * 6. Avanza al siguiente tramo, o cierra la lectura como completa con su
  *    resumen (RN-8.2-H, DT-9). HU 8.3.1: el avance lleva las pendientes de la
  *    bandeja por cuenta (`pendingByAccount`, DT-3), recontadas tras guardar.
@@ -36,6 +41,7 @@
  * @see platform-docs/stories/8.2.2-operaciones-no-utilizables-ibkr/refinamiento.md (T2)
  * @see platform-docs/stories/8.2.3-historico-completo-ibkr/refinamiento.md (T6)
  * @see platform-docs/stories/8.3.1-ver-descartar-pendientes/refinamiento.md (T3)
+ * @see platform-docs/stories/8.4.1-resolver-activo-memoria-ibkr/refinamiento.md (T6)
  */
 
 const admin = require('../firebaseAdmin');
@@ -50,6 +56,8 @@ const conexionesRepo = require('./ibkrConnectionsRepository');
 const lecturasRepo = require('./ibkrReadsRepository');
 const { ocultarToken } = require('./ibkrRedaction');
 const { clasificarOperacion } = require('./ibkrTradeClassification');
+const resolutor = require('./ibkrAssetResolver');
+const { CotizacionesNoDisponibles } = require('./ibkrTickerCheck');
 
 const { CAUSAS_DE_LECTURA } = config;
 
@@ -240,6 +248,53 @@ function operacionesAGuardar(xml, desde, asignadas, periodoDesde = desde) {
 }
 
 /**
+ * HU 8.4.1 — Resuelve el activo de las operaciones del tramo y las clasifica
+ * con él (RN-8.4-A, RN-8.4.1-A).
+ *
+ * @param {string} userId
+ * @param {object[]} operaciones - Las de `operacionesAGuardar`.
+ * @param {string} prefijo - Del log.
+ * @returns {Promise<{operaciones: object[], aprender: object[]}>}
+ * @throws {LecturaFallida} `cotizacionesNoDisponibles` si no se pudo comprobar ningún activo.
+ */
+async function resolverYClasificar(userId, operaciones, prefijo) {
+  let resolucion;
+  try {
+    resolucion = await resolutor.resolverActivos(userId, operaciones);
+  } catch (error) {
+    if (error instanceof CotizacionesNoDisponibles) {
+      console.warn(`${prefijo}, el servicio de cotizaciones no respondió al comprobar los activos: ${error.message}`);
+      throw new LecturaFallida(CAUSAS_DE_LECTURA.cotizacionesNoDisponibles);
+    }
+    throw error;
+  }
+  const resumen = resolutor.resumenDeResolucion(resolucion.operaciones);
+  console.log(`${prefijo}, activos: ${resumen.memoria} por tu memoria, ${resumen.automatico} automáticos, ${resumen.sinActivo} sin equivalencia`);
+  return {
+    operaciones: resolucion.operaciones.map((operacion) => ({ ...operacion, ...clasificarOperacion(operacion) })),
+    aprender: resolucion.aprender,
+  };
+}
+
+/**
+ * HU 8.4.1 — Guarda por instrumento lo aprendido (Escenario 1). No detiene la
+ * lectura si falla: lo leído ya está guardado y la siguiente lectura lo vuelve a
+ * aprender, porque la memoria por símbolo sigue resolviéndolo.
+ *
+ * @param {string} userId
+ * @param {object[]} aprender
+ * @param {string} prefijo
+ */
+async function aprenderSinDetener(userId, aprender, prefijo) {
+  try {
+    const guardadas = await resolutor.guardarAprendido(userId, aprender);
+    if (guardadas > 0) console.log(`${prefijo}, ${guardadas} equivalencias guardadas por instrumento`);
+  } catch (error) {
+    console.warn(`${prefijo}, no se pudo guardar lo aprendido por instrumento: ${error && error.name}: ${error && error.message}`);
+  }
+}
+
+/**
  * Las pendientes de la bandeja, si el tramo las recontó (HU 8.3.1, DT-3). Un
  * tramo saltado no guarda nada y no las toca.
  *
@@ -426,12 +481,14 @@ async function ejecutarTramo(lectura, { ahora = () => new Date(), esperar } = {}
       }
       throw error;
     }
-    const { operaciones, periodo, cuentas, sinIdentificador } = operacionesAGuardar(
+    const leidas = operacionesAGuardar(
       xml, lectura.from, new Set(instantanea.assignedAccounts), tramo.desde,
     );
+    const { periodo, cuentas, sinIdentificador } = leidas;
     if (sinIdentificador > 0) {
       console.warn(`${prefijo}, ${sinIdentificador} ejecuciones sin Trade ID no se guardaron`);
     }
+    const { operaciones, aprender } = await resolverYClasificar(userId, leidas.operaciones, prefijo);
 
     if (!(await sigueVigente(lectura))) {
       console.log(`${prefijo}, descartado antes de guardar: la lectura ya no es la vigente`);
@@ -439,6 +496,7 @@ async function ejecutarTramo(lectura, { ahora = () => new Date(), esperar } = {}
     }
     const momento = ahora().toISOString();
     await lecturasRepo.guardarOperaciones(connectionId, operaciones, momento);
+    await aprenderSinDetener(userId, aprender, prefijo);
     const pendientes = await lecturasRepo.pendientesPorCuenta(connectionId);
 
     const hasta = (periodo && periodo.hasta && periodo.hasta < tramo.hasta) ? periodo.hasta : tramo.hasta;

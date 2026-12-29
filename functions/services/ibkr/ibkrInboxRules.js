@@ -40,6 +40,17 @@
  *   en las dos: la que cambió toma el estado de sus datos nuevos y la otra
  *   vuelve a como estaba (DT-3).
  *
+ * HU 8.4.1 — El activo de Portastock no es un dato de IBKR (DT-3):
+ * - no entra en la huella y se recalcula en cada lectura (RN-8.4-G): sin nada
+ *   decidido, la operación toma la resolución nueva (sale de Pendientes sola o
+ *   vuelve a ella, sin decisión en Resueltas, Escenarios 9 y 10);
+ * - con algo decidido y los mismos datos, solo se reajusta el motivo
+ *   `activoSinEquivalencia` (`conMotivoDeActivo`): una descartada sigue
+ *   descartada (Escenario 11); una lista con decisión vigente (comisión
+ *   indicada) que pierde el activo vuelve a Pendientes con la comisión indicada
+ *   y la decisión pasa a la traza (`deshechaSinActivo`);
+ * - deshacer reajusta igual el motivo con el activo de ahora (QA-08).
+ *
  * Son funciones puras: las usan el *worker* al guardar y las acciones de la
  * callable. Ninguna toca transacciones, activos ni saldos (RN-8.3-H).
  *
@@ -47,10 +58,13 @@
  * @see platform-docs/stories/8.3.1-ver-descartar-pendientes/refinamiento.md (T1)
  * @see platform-docs/stories/8.3.2-indicar-comision-divisa/refinamiento.md (T1)
  * @see platform-docs/stories/8.3.3-aplicar-anulacion-ibkr/refinamiento.md (T2)
+ * @see platform-docs/stories/8.4.1-resolver-activo-memoria-ibkr/refinamiento.md (T5)
  */
 
 const crypto = require('crypto');
-const { ESTADOS, MOTIVOS, clasificacionDe } = require('./ibkrTradeClassification');
+const {
+  ESTADOS, MOTIVOS, clasificacionDe, conMotivoDeActivo,
+} = require('./ibkrTradeClassification');
 
 /** Los datos que trae IBKR de una operación, en el formato único (DT-8). */
 const CAMPOS_DE_IBKR = Object.freeze([
@@ -81,6 +95,8 @@ const ESTADOS_DE_DECISION = Object.freeze({
   deshechaPorIbkr: 'deshechaPorIbkr',
   /** HU 8.3.2: la comisión indicada que reemplazó Cambiar: solo traza (DT-6). */
   cambiada: 'cambiada',
+  /** HU 8.4.1: la operación perdió su activo y volvió a Pendientes: solo traza (DT-3). */
+  deshechaSinActivo: 'deshechaSinActivo',
 });
 
 /** Las decisiones que se ven en Resueltas. */
@@ -177,14 +193,18 @@ function fusionarRelectura(existente, nueva, ahora) {
   if (!mismosDatos && esAnulacionVigente(decision)) return deshacerAnulacionPorIbkr(existente, ahora, nueva);
 
   if (mismosDatos && (esVigente(decision) || indicada)) {
-    const { status, reasons } = clasificacionDe(existente);
+    // HU 8.4.1 (DT-3): lo decidido se respeta; solo se reajusta el motivo del activo.
+    const { status, reasons } = conMotivoDeActivo(clasificacionDe(existente), nueva);
+    const pierdeLaDecision = esVigente(decision) && status === ESTADOS.requiereRevision;
     return {
       ...base,
       status,
       reasons,
       indicatedCommission: indicada,
-      decision,
-      decisionLog,
+      decision: pierdeLaDecision ? null : decision,
+      decisionLog: pierdeLaDecision
+        ? [...decisionLog, { ...decision, state: ESTADOS_DE_DECISION.deshechaSinActivo, endedAt: ahora }]
+        : decisionLog,
       reviewNote: existente.reviewNote || null,
     };
   }
@@ -366,7 +386,28 @@ function estadoAnterior(operacion, traza) {
   };
   if (Array.isArray(previo.reasons)) documento.reasons = previo.reasons;
   if (previo.indicatedCommission !== undefined) documento.indicatedCommission = previo.indicatedCommission;
-  return documento;
+  return conActivoDeAhora(documento, operacion);
+}
+
+/**
+ * HU 8.4.1 (QA-08) — Lo que vuelve al deshacer, con el motivo del activo
+ * reajustado al `asset` de ahora: una descartada cuyo activo ya se aprendió
+ * vuelve «lista». Sin `asset` (leída antes de la HU) no cambia nada.
+ *
+ * @param {object} documento - Los campos que devuelve `estadoAnterior`.
+ * @param {object} operacion - El documento guardado.
+ * @returns {object}
+ */
+function conActivoDeAhora(documento, operacion) {
+  if (operacion.asset === undefined) return documento;
+  const reasons = Array.isArray(documento.reasons) ? documento.reasons : (operacion.reasons || []);
+  const ajustado = conMotivoDeActivo({ status: documento.status, reasons }, operacion);
+  return {
+    ...documento,
+    status: ajustado.status,
+    reasons: ajustado.reasons,
+    reviewNote: ajustado.status === ESTADOS.requiereRevision ? documento.reviewNote : null,
+  };
 }
 
 /**

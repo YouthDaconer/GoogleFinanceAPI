@@ -794,3 +794,109 @@ describe('filaDeLaBandeja con anulación — Escenarios 1, 2 y 3', () => {
     expect(filaDeLaBandeja(original, contexto).decision.annulment).toEqual({ role: 'original', pairTradeId: ID_T13 });
   });
 });
+
+// ---------------------------------------------------------------------------
+// HU 8.4.1 — El activo sigue a la memoria; lo decidido se respeta (RN-8.4-G, DT-3)
+// Datos de su `qa.md`: A4 (CSPX en LSEETF, sin equivalencia) y A2 (IWDA en AEB,
+// resuelta por el catálogo).
+// @see platform-docs/stories/8.4.1-resolver-activo-memoria-ibkr/qa.md
+// ---------------------------------------------------------------------------
+
+describe('relectura y deshacer con el activo — HU 8.4.1 (QA-06, QA-07, QA-08)', () => {
+  const CSPX_L = (origin = 'memoria') => ({ ticker: 'CSPX.L', origin, via: origin === 'memoria' ? 'simbolo' : 'catalogo', assetType: 'etf', currency: 'USD' });
+  const IWDA_AS = { ticker: 'IWDA.AS', origin: 'automatico', via: 'catalogo', assetType: 'etf', currency: 'EUR' };
+  const MOTIVO_CSPX = { code: 'activoSinEquivalencia', symbol: 'CSPX', listingExchange: 'LSEETF' };
+  const A4 = (asset) => leida({
+    tradeId: '4419383204', symbol: 'CSPX', commission: 0.5, commissionCurrency: 'USD', asset,
+  });
+  const A2 = (asset) => leida({
+    tradeId: '4419383202', accountId: 'U1234567', symbol: 'IWDA', listingExchange: 'AEB', currency: 'EUR',
+    commission: 1, commissionCurrency: 'EUR', asset,
+  });
+  const primeraLectura = (operacion) => fusionarRelectura(null, operacion, '2026-11-27T16:00:00.000Z');
+
+  it('A4 sin activo queda pendiente con «activo sin equivalencia: CSPX (LSEETF)» (QA-04)', () => {
+    expect(primeraLectura(A4(null))).toMatchObject({ status: 'requiereRevision', reasons: [MOTIVO_CSPX], decision: null });
+  });
+
+  it.each([
+    ['a) archivo', 'memoria'],
+    ['b) catálogo', 'automatico'],
+  ])('QA-06 %s: al releer con CSPX.L sale de Pendientes sola, lista y sin decisión en Resueltas', (_fila, origen) => {
+    const releida = fusionarRelectura(primeraLectura(A4(null)), A4(CSPX_L(origen)), DESPUES);
+
+    expect(releida).toMatchObject({ status: 'lista', reasons: [], asset: { ticker: 'CSPX.L', origin: origen }, decision: null });
+    expect(releida.decisionLog).toEqual([]);
+    expect(cambioDePendientes('requiereRevision', releida.status)).toBe(-1);
+  });
+
+  it('QA-07: retirar IWDA.AS del catálogo devuelve A2 a Pendientes con «activo sin equivalencia»', () => {
+    const releida = fusionarRelectura(primeraLectura(A2(IWDA_AS)), A2(null), DESPUES);
+
+    expect(releida).toMatchObject({
+      status: 'requiereRevision', asset: null, decision: null,
+      reasons: [{ code: 'activoSinEquivalencia', symbol: 'IWDA', listingExchange: 'AEB' }],
+    });
+  });
+
+  it('la huella no cambia con el activo: no es un dato de IBKR', () => {
+    expect(huellaDeOperacion(A4(null))).toBe(huellaDeOperacion(A4(CSPX_L())));
+  });
+
+  describe('QA-08: una operación descartada sigue descartada aunque la memoria aprenda', () => {
+    const descartadaYReleida = () => {
+      const guardada = primeraLectura(A4(null));
+      const { documento } = descartar(guardada, { uid: 'u-pro', ahora: AHORA, id: 'd-a4' });
+      return fusionarRelectura({ ...guardada, ...documento }, A4(CSPX_L()), DESPUES);
+    };
+
+    it('al releer con CSPX.L sigue descartada, con su decisión vigente', () => {
+      expect(descartadaYReleida()).toMatchObject({
+        status: 'descartada', reasons: [], asset: { ticker: 'CSPX.L' }, decision: { id: 'd-a4', state: 'vigente' },
+      });
+    });
+
+    it('al deshacer el descarte queda lista en CSPX.L', () => {
+      const releida = descartadaYReleida();
+      const { cambio, documento } = deshacer(releida, { uid: 'u-pro', ahora: DESPUES, decisionId: 'd-a4' });
+
+      expect(cambio).toBe(true);
+      expect({ ...releida, ...documento }).toMatchObject({ status: 'lista', reasons: [], reviewNote: null, decision: null });
+    });
+
+    it('si la memoria no aprendió nada, deshacer la devuelve a Pendientes con su motivo', () => {
+      const guardada = primeraLectura(A4(null));
+      const { documento: descartada } = descartar(guardada, { uid: 'u-pro', ahora: AHORA, id: 'd-a4' });
+      const { documento } = deshacer({ ...guardada, ...descartada }, { uid: 'u-pro', ahora: DESPUES, decisionId: 'd-a4' });
+
+      expect(documento).toMatchObject({ status: 'requiereRevision', reasons: [MOTIVO_CSPX] });
+    });
+  });
+
+  it('DT-3: una comisión indicada vigente que pierde el activo vuelve a Pendientes con la comisión indicada', () => {
+    const conActivo = leida({ asset: CSPX_L(), symbol: 'CSPX' }); // comisión 1.70 GBP
+    const guardada = primeraLectura(conActivo);
+    const { documento } = indicarComision(guardada, { amount: 2.15, uid: 'u-pro', ahora: AHORA, id: 'd-c' });
+    const indicada = { ...guardada, ...documento };
+    expect(indicada).toMatchObject({ status: 'lista', decision: { id: 'd-c', state: 'vigente' } });
+
+    const releida = fusionarRelectura(indicada, leida({ asset: null, symbol: 'CSPX' }), DESPUES);
+
+    expect(releida).toMatchObject({
+      status: 'requiereRevision', reasons: [MOTIVO_CSPX], decision: null,
+      indicatedCommission: { amount: 2.15, currency: 'USD' },
+    });
+    expect(releida.decisionLog).toEqual([expect.objectContaining({ id: 'd-c', state: ESTADOS_DE_DECISION.deshechaSinActivo })]);
+  });
+
+  it('una anulada no cambia aunque cambie el activo', () => {
+    const anulacion = leida({ tradeId: '4419383301', symbol: 'CSPX', commissionCurrency: 'USD', originalTradeId: '4419383204', asset: null });
+    const original = primeraLectura(A4(null));
+    const { documento } = aplicarAnulacion(primeraLectura(anulacion), original, { uid: 'u-pro', ahora: AHORA, id: 'd-an' });
+    const anulada = { ...primeraLectura(anulacion), ...documento };
+
+    const releida = fusionarRelectura(anulada, { ...anulacion, asset: CSPX_L() }, DESPUES);
+
+    expect(releida).toMatchObject({ status: 'anulada', reasons: [], decision: { id: 'd-an', state: 'vigente' } });
+  });
+});

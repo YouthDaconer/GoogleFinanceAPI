@@ -102,6 +102,8 @@ const CAUSAS_DE_LECTURA = {
   conexionNoUtilizable: 'conexionNoUtilizable',
   sinPlan: 'sinPlan',
   errorInterno: 'errorInterno',
+  /** HU 8.4.1 (DT-4): el servicio de cotizaciones no respondió al comprobar los activos. */
+  cotizacionesNoDisponibles: 'cotizacionesNoDisponibles',
 };
 
 /** Zona de las fechas del proyecto (estándar §4.10). */

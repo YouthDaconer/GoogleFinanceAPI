@@ -5,7 +5,9 @@
  * @see platform-docs/stories/8.2.2-operaciones-no-utilizables-ibkr/qa.md (QA-02, QA-03)
  */
 
-const { ESTADOS, clasificarOperacion, clasificacionDe } = require('../ibkrTradeClassification');
+const {
+  ESTADOS, clasificarOperacion, clasificacionDe, conMotivoDeActivo, esCompatible,
+} = require('../ibkrTradeClassification');
 
 /** Una operación en el formato único, comprada en USD con comisión en USD. */
 const operacion = (extra = {}) => ({
@@ -128,5 +130,70 @@ describe('clasificacionDe — la guardada o la calculada (DT-1)', () => {
 
   it('un estado guardado que no es uno de los tres se recalcula', () => {
     expect(clasificacionDe(operacion({ status: 'otro', reasons: [] })).status).toBe(ESTADOS.lista);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// HU 8.4.1 — «Activo sin equivalencia» y «lista» exige activo (RN-8.4.1-A)
+// @see platform-docs/stories/8.4.1-resolver-activo-memoria-ibkr/qa.md (QA-04)
+// ---------------------------------------------------------------------------
+
+const VUAA_L = { ticker: 'VUAA.L', origin: 'memoria', via: 'simbolo', assetType: 'etf', currency: 'USD' };
+const MOTIVO_CSPX = { code: 'activoSinEquivalencia', symbol: 'CSPX', listingExchange: 'LSEETF' };
+const cspx = (extra = {}) => operacion({ symbol: 'CSPX', listingExchange: 'LSEETF', asset: null, ...extra });
+
+describe('clasificarOperacion — el activo en Portastock (HU 8.4.1, RN-8.4.1-A)', () => {
+  it('A4 sin activo es «requiere revisión» con «activo sin equivalencia: CSPX (LSEETF)»', () => {
+    expect(clasificarOperacion(cspx())).toEqual({ status: 'requiereRevision', reasons: [MOTIVO_CSPX] });
+  });
+
+  it('con activo resuelto queda «lista»', () => {
+    expect(clasificarOperacion(operacion({ asset: VUAA_L }))).toEqual({ status: 'lista', reasons: [] });
+  });
+
+  it('el motivo se suma a los demás (comisión en otra divisa)', () => {
+    expect(clasificarOperacion(cspx({ commissionCurrency: 'GBP' })).reasons).toEqual([
+      { code: 'comisionEnOtraDivisa', currency: 'GBP' }, MOTIVO_CSPX,
+    ]);
+  });
+
+  it('DT-1: una operación leída antes de la HU (sin `asset`) no suma el motivo', () => {
+    expect(clasificarOperacion(operacion())).toEqual({ status: 'lista', reasons: [] });
+  });
+
+  it('una opción no compatible no lleva el motivo del activo', () => {
+    expect(clasificarOperacion(operacion({ assetClass: 'OPT', asset: null }))).toEqual({
+      status: 'noCompatible', reasons: [{ code: 'tipoDeActivo', assetClass: 'OPT' }],
+    });
+    expect(esCompatible({ assetClass: ' stk ' })).toBe(true);
+  });
+});
+
+describe('conMotivoDeActivo — solo se reajusta el motivo del activo (HU 8.4.1, DT-3)', () => {
+  it('requiere revisión solo por el activo y ya resuelto → lista', () => {
+    expect(conMotivoDeActivo({ status: 'requiereRevision', reasons: [MOTIVO_CSPX] }, cspx({ asset: VUAA_L })))
+      .toEqual({ status: 'lista', reasons: [] });
+  });
+
+  it('lista que pierde el activo → requiere revisión con el motivo', () => {
+    expect(conMotivoDeActivo({ status: 'lista', reasons: [] }, cspx())).toEqual({ status: 'requiereRevision', reasons: [MOTIVO_CSPX] });
+  });
+
+  it('descartada sigue descartada, con el motivo al día', () => {
+    expect(conMotivoDeActivo({ status: 'descartada', reasons: [MOTIVO_CSPX] }, cspx({ asset: VUAA_L })))
+      .toEqual({ status: 'descartada', reasons: [] });
+  });
+
+  it('con otro motivo pendiente sigue en revisión sin el del activo', () => {
+    const anula = { code: 'anula', tradeId: '1' };
+    expect(conMotivoDeActivo({ status: 'requiereRevision', reasons: [anula, MOTIVO_CSPX] }, cspx({ asset: VUAA_L })))
+      .toEqual({ status: 'requiereRevision', reasons: [anula] });
+  });
+
+  it('anulada, no compatible y las leídas antes de la HU no cambian', () => {
+    expect(conMotivoDeActivo({ status: 'anulada', reasons: [] }, cspx())).toEqual({ status: 'anulada', reasons: [] });
+    expect(conMotivoDeActivo({ status: 'lista', reasons: [] }, operacion())).toEqual({ status: 'lista', reasons: [] });
+    expect(conMotivoDeActivo({ status: 'noCompatible', reasons: [] }, cspx({ assetClass: 'OPT' })))
+      .toEqual({ status: 'noCompatible', reasons: [] });
   });
 });

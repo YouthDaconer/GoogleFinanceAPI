@@ -11,6 +11,11 @@
  * - RN-04: un perfil que dejó de coincidir se descarta en silencio.
  * - RN-15: la cuenta destino NUNCA se guarda.
  *
+ * HU 8.4.1: la misma memoria guarda también equivalencias POR INSTRUMENTO de la
+ * sincronización con IBKR (`Conid`), una por instrumento, en la misma colección
+ * `tickerEquivalences` con un id que la importación por archivo nunca forma
+ * (`{formato}#conid::{conid}`): el `#` no sale de un símbolo de archivo.
+ *
  * Ubicación: userData/{userId}/importProfiles/{sourceFormatId}
  * El acceso es exclusivamente server-side (admin SDK); firestore.rules deniega
  * cualquier acceso del cliente a esta subcolección.
@@ -42,6 +47,15 @@ const EQUIVALENCE_KEY_SEPARATOR = '::';
  * por id de documento, así que se lee en lotes de este tamaño.
  */
 const EQUIVALENCE_READ_BATCH_SIZE = 30;
+
+/** HU 8.4.1: marca del id de una equivalencia por instrumento (`{formato}#conid::{conid}`). */
+const INSTRUMENT_KEY_MARK = '#conid';
+
+/** HU 8.4.1: tipo de documento de una equivalencia por instrumento. */
+const INSTRUMENT_KIND = 'instrument';
+
+/** Tope de operaciones de un `db.batch()` (estándar §4.10). */
+const WRITE_BATCH_SIZE = 500;
 
 // ============================================================================
 // TYPES (JSDoc)
@@ -430,6 +444,155 @@ async function saveUserEquivalences(userId, sourceFormatId, equivalences) {
 }
 
 // ============================================================================
+// EQUIVALENCIAS POR INSTRUMENTO (HU 8.4.1)
+// ============================================================================
+
+/**
+ * Normaliza un `Conid` de IBKR para usarlo como parte de la clave.
+ *
+ * @param {*} conid
+ * @returns {string}
+ */
+function normalizeConid(conid) {
+  return String(conid === null || conid === undefined ? '' : conid).trim();
+}
+
+/**
+ * Clave de una equivalencia por instrumento (RN-8.4-D, DT-2 de la HU 8.4.1).
+ *
+ * @param {string} sourceFormatId - El del broker, `broker:interactive_brokers`.
+ * @param {string} conid
+ * @returns {string}
+ */
+function buildInstrumentKey(sourceFormatId, conid) {
+  return `${sourceFormatId}${INSTRUMENT_KEY_MARK}${EQUIVALENCE_KEY_SEPARATOR}${normalizeConid(conid)}`;
+}
+
+/**
+ * @param {string} userId
+ */
+function equivalencesRef(userId) {
+  return db.collection(USER_DATA_COLLECTION).doc(userId).collection(EQUIVALENCES_SUBCOLLECTION);
+}
+
+/**
+ * Lee las equivalencias por instrumento del usuario para un conjunto de `Conid`.
+ *
+ * A diferencia de la memoria por símbolo, un fallo de lectura se propaga: la
+ * sincronización no debe resolver como si la memoria no existiera.
+ *
+ * @param {string} userId
+ * @param {string} sourceFormatId
+ * @param {string[]} conids
+ * @returns {Promise<Map<string, Object>>} `Conid` → equivalencia
+ */
+async function getInstrumentEquivalences(userId, sourceFormatId, conids) {
+  const result = new Map();
+  const unique = [...new Set((conids || []).map(normalizeConid).filter(Boolean))];
+  if (!userId || !sourceFormatId || unique.length === 0) {
+    return result;
+  }
+
+  const collectionRef = equivalencesRef(userId);
+  for (let i = 0; i < unique.length; i += EQUIVALENCE_READ_BATCH_SIZE) {
+    const batch = unique.slice(i, i + EQUIVALENCE_READ_BATCH_SIZE);
+    const docs = await db.getAll(...batch.map(conid => collectionRef.doc(buildInstrumentKey(sourceFormatId, conid))));
+    docs.forEach((doc) => {
+      if (!doc.exists) return;
+      const data = doc.data();
+      if (data.kind !== INSTRUMENT_KIND || !data.resolvedSymbol || !data.conid) return;
+      result.set(normalizeConid(data.conid), {
+        conid: normalizeConid(data.conid),
+        sourceSymbol: data.sourceSymbol || null,
+        resolvedSymbol: data.resolvedSymbol,
+        assetType: data.assetType || 'stock',
+        currency: data.currency || null,
+      });
+    });
+  }
+  return result;
+}
+
+/**
+ * Los instrumentos que el usuario tiene en su memoria para cada símbolo: un
+ * símbolo puede tener varios, uno por bolsa (RN-8.4-D). Una consulta `in` por
+ * lote sobre `instrumentKey`, con el índice simple.
+ *
+ * @param {string} userId
+ * @param {string} sourceFormatId
+ * @param {string[]} symbols
+ * @returns {Promise<Map<string, Set<string>>>} Símbolo normalizado → `Conid`
+ */
+async function getInstrumentSymbolsInMemory(userId, sourceFormatId, symbols) {
+  const result = new Map();
+  const unique = [...new Set((symbols || []).map(normalizeSymbol).filter(Boolean))];
+  if (!userId || !sourceFormatId || unique.length === 0) {
+    return result;
+  }
+
+  const collectionRef = equivalencesRef(userId);
+  for (let i = 0; i < unique.length; i += EQUIVALENCE_READ_BATCH_SIZE) {
+    const keys = unique.slice(i, i + EQUIVALENCE_READ_BATCH_SIZE)
+      .map(symbol => buildEquivalenceKey(sourceFormatId, symbol));
+    const snapshot = await collectionRef.where('instrumentKey', 'in', keys).get();
+    snapshot.docs.forEach((doc) => {
+      const data = doc.data();
+      if (data.kind !== INSTRUMENT_KIND || !data.conid || !data.sourceSymbol) return;
+      const symbol = normalizeSymbol(data.sourceSymbol);
+      if (!result.has(symbol)) result.set(symbol, new Set());
+      result.get(symbol).add(normalizeConid(data.conid));
+    });
+  }
+  return result;
+}
+
+/**
+ * Guarda (o reemplaza) equivalencias por instrumento: una por `Conid`, así que
+ * guardar dos veces la misma no duplica nada (QA-09 de la HU 8.4.1).
+ *
+ * @param {string} userId
+ * @param {string} sourceFormatId
+ * @param {Array<{conid: string, sourceSymbol: string, listingExchange?: string|null,
+ *   resolvedSymbol: string, assetType?: string, currency?: string|null}>} items
+ * @returns {Promise<number>} Cuántas se guardaron
+ */
+async function saveInstrumentEquivalences(userId, sourceFormatId, items) {
+  const porConid = new Map();
+  for (const item of items || []) {
+    const conid = normalizeConid(item && item.conid);
+    const sourceSymbol = normalizeSymbol(item && item.sourceSymbol);
+    const resolvedSymbol = String((item && item.resolvedSymbol) || '').trim();
+    if (!conid || !sourceSymbol || !resolvedSymbol || conid.length > 40 || resolvedSymbol.length > 40) continue;
+    porConid.set(conid, {
+      kind: INSTRUMENT_KIND,
+      conid,
+      sourceSymbol,
+      instrumentKey: buildEquivalenceKey(sourceFormatId, sourceSymbol),
+      listingExchange: item.listingExchange ? String(item.listingExchange).slice(0, 40) : null,
+      resolvedSymbol,
+      assetType: String(item.assetType || 'stock'),
+      currency: item.currency ? String(item.currency).toUpperCase().slice(0, 8) : null,
+      sourceFormatId,
+    });
+  }
+  if (!userId || !sourceFormatId || porConid.size === 0) {
+    return 0;
+  }
+
+  const collectionRef = equivalencesRef(userId);
+  const updatedAt = new Date().toISOString();
+  const entries = [...porConid.values()];
+  for (let i = 0; i < entries.length; i += WRITE_BATCH_SIZE) {
+    const batch = db.batch();
+    entries.slice(i, i + WRITE_BATCH_SIZE).forEach((entry) => {
+      batch.set(collectionRef.doc(buildInstrumentKey(sourceFormatId, entry.conid)), { ...entry, updatedAt });
+    });
+    await batch.commit();
+  }
+  return entries.length;
+}
+
+// ============================================================================
 // EXPORTS
 // ============================================================================
 
@@ -444,6 +607,12 @@ module.exports = {
   saveUserEquivalences,
   buildEquivalenceKey,
 
+  // HU 8.4.1: equivalencias por instrumento
+  getInstrumentEquivalences,
+  getInstrumentSymbolsInMemory,
+  saveInstrumentEquivalences,
+  buildInstrumentKey,
+
   // For testing
   sanitizeMappings,
   sanitizeDefaultValues,
@@ -454,4 +623,5 @@ module.exports = {
   PROFILES_SUBCOLLECTION,
   EQUIVALENCES_SUBCOLLECTION,
   EQUIVALENCE_KEY_SEPARATOR,
+  INSTRUMENT_KIND,
 };

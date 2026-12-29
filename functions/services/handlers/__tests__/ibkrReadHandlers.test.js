@@ -641,3 +641,42 @@ describe('listReadTrades — operaciones leídas antes de la HU 8.2.2 (DT-1)', (
     expect(summary).toEqual({ total: 7, lista: 7, requiereRevision: 0, noCompatible: 0, descartada: 0, anulada: 0 });
   });
 });
+
+// ---------------------------------------------------------------------------
+// HU 8.4.1 — La vista trae el activo de Portastock de cada operación (QA-10)
+// @see platform-docs/stories/8.4.1-resolver-activo-memoria-ibkr/qa.md
+// ---------------------------------------------------------------------------
+
+describe('listReadTrades — el activo en Portastock (HU 8.4.1, QA-10)', () => {
+  const VUAA_L = { ticker: 'VUAA.L', origin: 'memoria', via: 'simbolo', assetType: 'etf', currency: 'USD' };
+  const conActivo = (base, asset) => ({ ...base, asset, ...clasificarOperacion({ ...base, asset }) });
+
+  beforeEach(async () => {
+    await leerR1();
+    await guardarOperaciones(C1, [
+      conActivo({ ...operacion('4419383201', 'U7654321', '2026-11-18'), symbol: 'VUAA', listingExchange: 'LSEETF' }, VUAA_L),
+      conActivo({ ...operacion('4419383204', 'U7654321', '2026-11-22'), symbol: 'CSPX', listingExchange: 'LSEETF' }, null),
+    ], '2026-12-01T07:00:00.000Z');
+  });
+
+  it('cada fila trae su activo y origen; la que no tiene equivalencia, su motivo', async () => {
+    const { trades } = await listReadTrades(ctx(), { connectionId: C1, accountId: 'U7654321' });
+    const porId = Object.fromEntries(trades.map((t) => [t.tradeId, t]));
+
+    expect(porId['4419383201']).toMatchObject({ status: 'lista', asset: VUAA_L });
+    expect(porId['4419383204']).toMatchObject({
+      status: 'requiereRevision', asset: null,
+      reasons: [{ code: 'activoSinEquivalencia', symbol: 'CSPX', listingExchange: 'LSEETF' }],
+    });
+    // Las leídas antes de la HU no traen `asset` (DT-1).
+    expect(porId['4419382730']).not.toHaveProperty('asset');
+  });
+
+  it('U-OTRO no ve el activo de las operaciones de U-PRO', async () => {
+    store.docs.set('ibkrConnections/u-otro', { userId: 'u-otro', connections: {} });
+
+    const error = await rechazo(listReadTrades(ctx('u-otro'), { connectionId: C1 }));
+
+    expect(error.code).toBe('not-found');
+  });
+});

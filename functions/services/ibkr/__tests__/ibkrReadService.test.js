@@ -16,6 +16,13 @@
  * pendientes por cuenta en la lectura (RN-8.3-I, DT-3).
  *
  * @see platform-docs/stories/8.3.1-ver-descartar-pendientes/qa.md
+ *
+ * HU 8.4.1 — El tramo resuelve el activo de cada operación. La base lleva la
+ * memoria M0 del `qa.md` de la 8.4.1 (`VUAA` → `VUAA.L`, enseñada al importar un
+ * archivo) y el servicio de cotizaciones simulado: por defecto existe todo lo
+ * que se pregunta.
+ *
+ * @see platform-docs/stories/8.4.1-resolver-activo-memoria-ibkr/qa.md
  */
 
 jest.mock('../../firebaseAdmin', () => ({
@@ -36,6 +43,15 @@ jest.mock('../ibkrTokenVault', () => ({ descifrarToken: (...args) => mockDescifr
 jest.mock('../../helpers/subscriptionValidator', () => ({
   effectiveFeaturesOf: async (subscription) => (subscription && subscription.features) || {},
 }));
+
+const mockTickersQueExisten = jest.fn();
+jest.mock('../ibkrTickerCheck', () => {
+  const real = jest.requireActual('../ibkrTickerCheck');
+  return { ...real, tickersQueExisten: (...args) => mockTickersQueExisten(...args) };
+});
+
+/** Cotizaciones donde existe todo lo que se pregunta, como ETF en USD. */
+const existeTodo = async (tickers) => new Map(tickers.map((t) => [t.toUpperCase(), { ticker: t.toUpperCase(), assetType: 'etf', currency: 'USD' }]));
 
 const { store } = require('../../__tests__/support/firestoreEnMemoria');
 const { IbkrFlexError } = require('../ibkrFlexClient');
@@ -110,6 +126,10 @@ function sembrar({ accounts, expiresOn = '2030-01-01', extra = {} } = {}) {
   });
   store.docs.set(`ibkrSecrets/${C1}`, { userId: UID, tokenCiphertext: 'cifrado', kmsKey: 'llave' });
   store.docs.set(`userData/${UID}`, { subscription: { planId: 'pro', features: { hasBrokerSync: true } } });
+  // HU 8.4.1, M0: lo que el usuario enseñó al importar un archivo de IBKR.
+  store.docs.set(`userData/${UID}/tickerEquivalences/broker:interactive_brokers::VUAA`, {
+    sourceSymbol: 'VUAA', resolvedSymbol: 'VUAA.L', assetType: 'etf', currency: 'USD', sourceFormatId: 'broker:interactive_brokers',
+  });
 }
 
 const HOY = '2026-11-27';
@@ -156,6 +176,8 @@ beforeEach(() => {
   mockObtenerInforme.mockReset();
   mockDescifrarToken.mockReset();
   mockDescifrarToken.mockResolvedValue(T_A);
+  mockTickersQueExisten.mockReset();
+  mockTickersQueExisten.mockImplementation(existeTodo);
   jest.spyOn(console, 'log').mockImplementation(() => {});
   jest.spyOn(console, 'warn').mockImplementation(() => {});
   jest.spyOn(console, 'error').mockImplementation(() => {});
@@ -1055,5 +1077,79 @@ describe('la bandeja al releer — HU 8.3.1 Escenario 4, RN-8.3-I (QA-05, QA-10)
     const { lectura } = await leer();
 
     expect(lectura.summary).toEqual({ total: 7, lista: 4, requiereRevision: 1, noCompatible: 1, descartada: 1, anulada: 0 });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// HU 8.4.1 — Cada operación compatible llega con su activo de Portastock
+// @see platform-docs/stories/8.4.1-resolver-activo-memoria-ibkr/qa.md
+// ---------------------------------------------------------------------------
+
+describe('el tramo resuelve el activo — HU 8.4.1 (QA-01, QA-02, QA-04, QA-11)', () => {
+  /** A1, A3, A4 y una opción del `qa.md` de la 8.4.1, cada una con su `Conid`. */
+  const A = [
+    { tradeID: '4419383201', accountId: 'U7654321', symbol: 'VUAA', listingExchange: 'LSEETF', conid: '900001001', assetCategory: 'STK', buySell: 'BUY', quantity: '10', tradePrice: '104.88', ibCommission: '-1.00', ibCommissionCurrency: 'USD', tradeDate: '20261118', tradeTime: '090500' },
+    { tradeID: '4419383203', accountId: 'U1234567', symbol: 'MSFT', listingExchange: 'NASDAQ', conid: '900001003', assetCategory: 'STK', buySell: 'SELL', quantity: '-4', tradePrice: '421.05', ibCommission: '-1.00', ibCommissionCurrency: 'USD', tradeDate: '20261103', tradeTime: '140200' },
+    { tradeID: '4419383204', accountId: 'U7654321', symbol: 'CSPX', listingExchange: 'LSEETF', conid: '900001004', assetCategory: 'STK', buySell: 'BUY', quantity: '2', tradePrice: '650.10', ibCommission: '-0.50', ibCommissionCurrency: 'USD', tradeDate: '20261122', tradeTime: '100000' },
+    { tradeID: '4419383210', accountId: 'U1234567', symbol: 'AAPL 20DEC26 250 C', listingExchange: 'CBOE', conid: '900001010', assetCategory: 'OPT', buySell: 'SELL', quantity: '-1', tradePrice: '3.10', ibCommission: '-0.65', ibCommissionCurrency: 'USD', tradeDate: '20261112', tradeTime: '144700' },
+  ];
+  /** Existen VUAA.L y MSFT; CSPX no tiene equivalencia. */
+  const cotizacionesQa = async (tickers) => new Map(tickers
+    .map((t) => t.toUpperCase())
+    .filter((t) => ['VUAA.L', 'MSFT'].includes(t))
+    .map((t) => [t, { ticker: t, assetType: t === 'MSFT' ? 'stock' : 'etf', currency: 'USD' }]));
+  const rutaInstrumento = `userData/${UID}/tickerEquivalences/broker:interactive_brokers#conid::900001001`;
+
+  beforeEach(() => {
+    mockTickersQueExisten.mockImplementation(cotizacionesQa);
+    mockObtenerInforme.mockResolvedValue(informe(A));
+  });
+
+  it('guarda el activo y su origen, deja CSPX en la bandeja y la opción sin activo', async () => {
+    const { lectura } = await leer();
+
+    const leidas = porId();
+    expect(leidas['4419383201']).toMatchObject({ status: 'lista', reasons: [], asset: { ticker: 'VUAA.L', origin: 'memoria' } });
+    expect(leidas['4419383203']).toMatchObject({ status: 'lista', asset: { ticker: 'MSFT', origin: 'automatico', assetType: 'stock' } });
+    expect(leidas['4419383204']).toMatchObject({
+      status: 'requiereRevision', asset: null,
+      reasons: [{ code: 'activoSinEquivalencia', symbol: 'CSPX', listingExchange: 'LSEETF' }],
+    });
+    expect(leidas['4419383210']).toMatchObject({ status: 'noCompatible', asset: null, reasons: [{ code: 'tipoDeActivo', assetClass: 'OPT' }] });
+    expect(lectura.pendingByAccount).toEqual({ U7654321: 1 });
+    expect(lectura.summary).toMatchObject({ total: 4, lista: 2, requiereRevision: 1, noCompatible: 1 });
+  });
+
+  it('QA-01: aprende 900001001 → VUAA.L por instrumento; QA-09: releer no lo duplica ni duplica A1', async () => {
+    await leer();
+    expect(doc(rutaInstrumento)).toMatchObject({ kind: 'instrument', resolvedSymbol: 'VUAA.L', sourceSymbol: 'VUAA' });
+
+    await leer();
+
+    const instrumentos = [...store.docs.keys()].filter((r) => r.includes('#conid::'));
+    expect(instrumentos).toEqual([rutaInstrumento]);
+    expect(porId()['4419383201'].asset).toMatchObject({ ticker: 'VUAA.L', via: 'instrumento' });
+    expect(operacionesLeidas()).toHaveLength(4);
+  });
+
+  it('QA-11: nada toca transacciones, activos ni saldos', async () => {
+    const antes = JSON.stringify([doc('portfolioAccounts/P1'), doc('portfolioAccounts/P2')]);
+
+    await leer();
+
+    expect([...store.docs.keys()].some((r) => r.startsWith('transactions/') || r.startsWith('assets/'))).toBe(false);
+    expect(JSON.stringify([doc('portfolioAccounts/P1'), doc('portfolioAccounts/P2')])).toBe(antes);
+  });
+
+  it('DT-4: sin servicio de cotizaciones la lectura termina incompleta, sin guardar ni aprender nada', async () => {
+    const { CotizacionesNoDisponibles } = jest.requireActual('../ibkrTickerCheck');
+    mockTickersQueExisten.mockRejectedValue(new CotizacionesNoDisponibles('HTTP 503'));
+
+    const { resultado, lectura } = await leer();
+
+    expect(resultado).toEqual({ desenlace: 'incompleta', causa: 'cotizacionesNoDisponibles' });
+    expect(lectura).toMatchObject({ status: 'incompleta', error: { causa: 'cotizacionesNoDisponibles' } });
+    expect(operacionesLeidas()).toHaveLength(0);
+    expect(doc(rutaInstrumento)).toBeUndefined();
   });
 });
