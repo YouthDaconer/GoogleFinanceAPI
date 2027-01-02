@@ -237,18 +237,18 @@ describe('fecha «desde» — HU 8.2.3 RN-8.2-B (QA-02)', () => {
 describe('tramos de la lectura — HU 8.2.3 RN-8.2-C, DT-1 (QA-01, QA-02)', () => {
   it('QA-01: del 2022-01-01 al 2026-11-26 son 5 tramos de hasta 365 días, sin huecos ni solapes', () => {
     expect(tramosDeLectura('2022-01-01', '2026-11-26')).toEqual([
-      { desde: '2022-01-01', hasta: '2022-12-31' },
-      { desde: '2023-01-01', hasta: '2023-12-31' },
-      { desde: '2024-01-01', hasta: '2024-12-30' },
-      { desde: '2024-12-31', hasta: '2025-12-30' },
-      { desde: '2025-12-31', hasta: '2026-11-26' },
+      { desde: '2022-01-01', hasta: '2022-12-30' },
+      { desde: '2022-12-31', hasta: '2023-12-29' },
+      { desde: '2023-12-30', hasta: '2024-12-27' },
+      { desde: '2024-12-28', hasta: '2025-12-26' },
+      { desde: '2025-12-27', hasta: '2026-11-26' },
     ]);
   });
 
-  it('el 2024-02-29 queda dentro de un tramo y el 2024-12-31 abre el siguiente', () => {
+  it('el 2024-02-29 queda dentro de un tramo y el 2024-12-28 abre el siguiente', () => {
     const tramos = tramosDeLectura('2022-01-01', '2026-11-26');
     expect(tramos.filter((t) => t.desde <= '2024-02-29' && '2024-02-29' <= t.hasta)).toHaveLength(1);
-    expect(tramos[3].desde).toBe('2024-12-31');
+    expect(tramos[3].desde).toBe('2024-12-28');
   });
 
   it('QA-02: del 2025-11-26 al 2026-11-26 (366 días) son 2 tramos', () => {
@@ -264,6 +264,51 @@ describe('tramos de la lectura — HU 8.2.3 RN-8.2-C, DT-1 (QA-01, QA-02)', () =
 
   it('DT-7: «desde» hoy, con IBKR publicado hasta ayer, lee el día de ayer', () => {
     expect(tramosDeLectura('2026-11-27', '2026-11-26')).toEqual([{ desde: '2026-11-26', hasta: '2026-11-26' }]);
+  });
+});
+
+describe('ningún tramo termina en sábado — IBKR responde 1003 (fallo de la HU 8.2.3, 2026-12-31)', () => {
+  const sabados = (tramos) => tramos.filter((t) => new Date(`${t.hasta}T12:00:00Z`).getUTCDay() === 6);
+
+  it('desde un sábado: el tramo acaba el viernes y el siguiente empieza el sábado', () => {
+    expect(tramosDeLectura('2025-06-28', '2026-12-30')).toEqual([
+      { desde: '2025-06-28', hasta: '2026-06-26' },
+      { desde: '2026-06-27', hasta: '2026-12-30' },
+    ]);
+  });
+
+  it('desde un viernes no cambia nada', () => {
+    expect(tramosDeLectura('2025-07-04', '2026-12-30')).toEqual([
+      { desde: '2025-07-04', hasta: '2026-07-03' },
+      { desde: '2026-07-04', hasta: '2026-12-30' },
+    ]);
+  });
+
+  it('leída un domingo (publicado hasta el sábado): el último tramo acaba el viernes', () => {
+    expect(tramosDeLectura('2026-12-20', '2026-12-26')).toEqual([{ desde: '2026-12-20', hasta: '2026-12-25' }]);
+  });
+
+  it('un último tramo de solo un sábado sobra', () => {
+    expect(tramosDeLectura('2025-12-26', '2026-12-26')).toEqual([{ desde: '2025-12-26', hasta: '2026-12-25' }]);
+  });
+
+  it.each([
+    ['«desde» el mismo sábado', '2026-12-26'],
+    ['«desde» hoy domingo (DT-7)', '2026-12-27'],
+  ])('%s: se lee el viernes, como en DT-7', (_caso, desde) => {
+    expect(tramosDeLectura(desde, '2026-12-26')).toEqual([{ desde: '2026-12-25', hasta: '2026-12-25' }]);
+  });
+
+  it('todo el rango permitido: sin sábados al final, sin huecos ni solapes, ≤ 365 días', () => {
+    const tramos = tramosDeLectura('2022-01-01', '2026-12-31');
+    expect(sabados(tramos)).toEqual([]);
+    expect(tramos[0].desde).toBe('2022-01-01');
+    expect(tramos[tramos.length - 1].hasta).toBe('2026-12-31');
+    tramos.forEach((t, i) => {
+      const dias = (Date.parse(t.hasta) - Date.parse(t.desde)) / 86_400_000 + 1;
+      expect(dias).toBeLessThanOrEqual(365);
+      if (i > 0) expect(Date.parse(t.desde) - Date.parse(tramos[i - 1].hasta)).toBe(86_400_000);
+    });
   });
 });
 

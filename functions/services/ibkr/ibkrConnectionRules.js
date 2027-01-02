@@ -283,21 +283,57 @@ function ultimoDiaPublicado(hoy) {
  * ayer), se lee el último día publicado y no se guarda nada anterior a
  * «desde» (DT-7).
  *
+ * Ningún tramo termina en sábado (ver `SABADO`): ese tramo acaba el
+ * viernes y el siguiente empieza el sábado. Un tramo que sería solo un sábado
+ * sobra si hay otros antes; si es el único, se lee el viernes, como en DT-7.
+ *
  * @param {string} desde - `YYYY-MM-DD`
  * @param {string} hasta - `YYYY-MM-DD`, último día publicado.
  * @returns {Array<{desde: string, hasta: string}>}
  */
 function tramosDeLectura(desde, hasta) {
-  if (desde > hasta) return [{ desde: hasta, hasta }];
+  if (desde > hasta) return [viernesSiEsSabado({ desde: hasta, hasta })];
   const fin = DateTime.fromISO(hasta, { zone: ZONA });
   const tramos = [];
   let inicio = DateTime.fromISO(desde, { zone: ZONA });
   while (inicio <= fin) {
-    const ultimo = DateTime.min(inicio.plus({ days: DIAS_POR_TRAMO - 1 }), fin);
+    let ultimo = DateTime.min(inicio.plus({ days: DIAS_POR_TRAMO - 1 }), fin);
+    if (ultimo.weekday === SABADO) {
+      if (ultimo.equals(inicio)) {
+        if (tramos.length === 0) tramos.push(viernesSiEsSabado({ desde: inicio.toISODate(), hasta: inicio.toISODate() }));
+        break;
+      }
+      ultimo = ultimo.minus({ days: 1 });
+    }
     tramos.push({ desde: inicio.toISODate(), hasta: ultimo.toISODate() });
     inicio = ultimo.plus({ days: 1 });
   }
   return tramos;
+}
+
+/**
+ * IBKR responde 1003 («Statement is not available») a todo periodo que
+ * termina en sábado, aunque la cuenta tenga operaciones en él (probado con la
+ * cuenta del PO el 2026-12-31: 2025-06-28 → 2026-06-27 y 2025-07-05 →
+ * 2026-07-04 dan 1003; los mismos periodos terminados en viernes, o uno que
+ * empieza en sábado y termina otro día, devuelven las operaciones). Terminar
+ * en domingo funciona. Por eso, al partir la lectura, ningún tramo acaba en
+ * sábado (ver `tramosDeLectura`).
+ */
+const SABADO = 6;
+
+/**
+ * Un tramo de un solo sábado pasa al viernes anterior. No se guarda nada
+ * anterior a «desde» (DT-7), así que solo cambia lo que se pide a IBKR.
+ *
+ * @param {{desde: string, hasta: string}} tramo
+ * @returns {{desde: string, hasta: string}}
+ */
+function viernesSiEsSabado(tramo) {
+  const dia = DateTime.fromISO(tramo.hasta, { zone: ZONA });
+  if (dia.weekday !== SABADO) return tramo;
+  const viernes = dia.minus({ days: 1 }).toISODate();
+  return { desde: viernes, hasta: viernes };
 }
 
 /**
@@ -356,9 +392,14 @@ const CODIGO_SIN_EXTRACTO = 1003;
  *
  * IBKR responde 1003 a un tramo que cae entero antes de la apertura de la
  * cuenta. Un tramo que solo empieza antes devuelve lo que hay (probado con la
- * cuenta del PO el 2026-12-14: 2022 y 2023 → 1003; 2024 → la primera
- * operación del 2024-06-28). Así que, mientras no se haya leído ningún tramo,
- * el 1003 significa «la cuenta aún no existía»: se pasa al siguiente.
+ * cuenta del PO el 2026-12-14: 2023 → 1003; 2024 → la primera operación del
+ * 2024-06-28). Así que, mientras no se haya leído ningún tramo, el 1003
+ * significa «la cuenta aún no existía»: se pasa al siguiente.
+ *
+ * IBKR también responde 1003 a un periodo que termina en sábado, aunque haya
+ * operaciones (probado el 2026-12-31 con la misma cuenta). Saltarlo perdía
+ * un año sin avisar y la lectura quedaba «terminada».
+ * Ya no ocurre porque ningún tramo termina en sábado (`tramosDeLectura`).
  *
  * Después de un tramo leído, o en el último tramo, el 1003 cierra la lectura
  * como siempre: la cuenta ya existía y el hueco sería un fallo de IBKR.

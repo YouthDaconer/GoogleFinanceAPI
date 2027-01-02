@@ -707,7 +707,7 @@ describe('la lectura sigue sin mí — HU 8.2.3 Escenario 3 (QA-03)', () => {
     });
 
     expect(progreso).toMatchObject({
-      status: 'enCola', chunkIndex: 2, chunkCount: 5, readUntil: '2023-12-31', count: hastaElTramo(2),
+      status: 'enCola', chunkIndex: 2, chunkCount: 5, readUntil: '2023-12-29', count: hastaElTramo(2),
     });
     expect(Date.parse(progreso.heartbeatAt)).toBe(AHORA.getTime());
   });
@@ -719,13 +719,13 @@ describe('falla un tramo — HU 8.2.3 Escenario 5, RN-8.2.3-A (QA-05)', () => {
     ['página HTML en lugar del informe', new IbkrFlexError('ibkrNoDisponible', null, 'informeIrreconocible'), 'ibkrNoDisponible'],
     ['1019 durante más de 60 s', new IbkrFlexError('informeEnGeneracion', 1019), 'informeEnGeneracion'],
     ['sin respuesta', new IbkrFlexError('ibkrNoDisponible', null, 'red:TimeoutError'), 'ibkrNoDisponible'],
-  ])('%s en el tramo 3: incompleta hasta el 2023-12-31, conserva los tramos 1 y 2 y no pide el 4 ni el 5', async (_caso, error, causa) => {
+  ])('%s en el tramo 3: incompleta hasta el 2023-12-29, conserva los tramos 1 y 2 y no pide el 4 ni el 5', async (_caso, error, causa) => {
     ibkrConH1({ fallar: (n) => (n === 3 ? error : null) });
 
     const { resultado, lectura } = await leer(DESDE_H1);
 
     expect(resultado).toMatchObject({ desenlace: 'incompleta', causa });
-    expect(lectura).toMatchObject({ status: 'incompleta', readUntil: '2023-12-31', count: hastaElTramo(2), lastSuccess: null });
+    expect(lectura).toMatchObject({ status: 'incompleta', readUntil: '2023-12-29', count: hastaElTramo(2), lastSuccess: null });
     expect(lectura.error.causa).toBe(causa);
     expect(operacionesLeidas()).toHaveLength(hastaElTramo(2));
     expect(mockObtenerInforme).toHaveBeenCalledTimes(3);
@@ -764,7 +764,7 @@ describe('años anteriores a la cuenta — HU 8.2.3 T20 (IBKR da 1003 a un tramo
 
   it('termina completa con lo de 2024 en adelante y pidió los 5 tramos', async () => {
     ibkrConH1({ fallar: sinExtractoAntesDe2024 });
-    const desde2024 = H1.filter((f) => f.tradeDate >= '20240101').length;
+    const desde2024 = H1.filter((f) => f.tradeDate >= compacta(TRAMOS_H1[2].desde)).length; // el tramo 3 empieza el sábado 2023-12-30
 
     const { resultados, lectura } = await leer(DESDE_H1);
 
@@ -781,7 +781,7 @@ describe('años anteriores a la cuenta — HU 8.2.3 T20 (IBKR da 1003 a un tramo
     const { resultado, lectura } = await leer(DESDE_H1);
 
     expect(resultado).toMatchObject({ desenlace: 'incompleta', causa: 'ibkrNoDisponible' });
-    expect(lectura).toMatchObject({ readUntil: '2023-12-31', error: { causa: 'ibkrNoDisponible', codigoIbkr: 1003 } });
+    expect(lectura).toMatchObject({ readUntil: '2023-12-29', error: { causa: 'ibkrNoDisponible', codigoIbkr: 1003 } });
     expect(mockObtenerInforme).toHaveBeenCalledTimes(3);
   });
 
@@ -823,7 +823,7 @@ describe('token rechazado a mitad — HU 8.2.3 Escenario 6, RN-8.2-H (QA-06)', (
 
     const { lectura } = await leer(DESDE_H1);
 
-    expect(lectura).toMatchObject({ status: 'incompleta', readUntil: '2023-12-31', error: { causa: 'tokenInvalido' } });
+    expect(lectura).toMatchObject({ status: 'incompleta', readUntil: '2023-12-29', error: { causa: 'tokenInvalido' } });
     expect(operacionesLeidas()).toHaveLength(hastaElTramo(2));
     expect(doc(`ibkrConnections/${UID}`).connections[C1].tokenRejectedAt).toBe(AHORA.toISOString());
     expect(mockObtenerInforme).toHaveBeenCalledTimes(3);
@@ -839,7 +839,7 @@ describe('límites de IBKR — HU 8.2.3 Escenario 7, RN-8.2-C (QA-07)', () => {
 
     const { lectura } = await leer(DESDE_H1);
 
-    expect(lectura).toMatchObject({ status: 'incompleta', readUntil: '2022-12-31', error: { causa, codigoIbkr: codigo } });
+    expect(lectura).toMatchObject({ status: 'incompleta', readUntil: '2022-12-30', error: { causa, codigoIbkr: codigo } });
     expect(mockObtenerInforme).toHaveBeenCalledTimes(2);
   });
 
@@ -982,7 +982,7 @@ describe('cambios en la conexión durante una lectura — HU 8.2.3 Escenario 9, 
       },
     });
 
-    expect(lectura).toMatchObject({ status: 'incompleta', readUntil: '2023-12-31', error: { causa: 'sinPlan' } });
+    expect(lectura).toMatchObject({ status: 'incompleta', readUntil: '2023-12-29', error: { causa: 'sinPlan' } });
     expect(operacionesLeidas()).toHaveLength(hastaElTramo(2));
     expect(mockObtenerInforme).toHaveBeenCalledTimes(2);
   });
